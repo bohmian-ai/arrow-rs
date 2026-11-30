@@ -1100,6 +1100,10 @@ impl ArrowReaderMetadata {
     ///
     /// This function will not attempt to load the PageIndex if not present in the metadata, regardless
     /// of the settings in `options`. See [`Self::load`] to load metadata including the page index if needed.
+    ///
+    /// Without a supplied schema, virtual columns or `skip_arrow_metadata`,
+    /// the Arrow schema is [`ParquetMetaData::arrow_schema`], derived once per
+    /// `metadata` and shared by every reader opened from it.
     pub fn try_new(metadata: Arc<ParquetMetaData>, options: ArrowReaderOptions) -> Result<Self> {
         match options.supplied_schema {
             Some(supplied_schema) => Self::with_supplied_schema(
@@ -1107,6 +1111,14 @@ impl ArrowReaderMetadata {
                 supplied_schema.clone(),
                 &options.virtual_columns,
             ),
+            None if !options.skip_arrow_metadata && options.virtual_columns.is_empty() => {
+                let (schema, fields) = metadata.arrow_schema_and_fields()?;
+                Ok(Self {
+                    metadata,
+                    schema,
+                    fields,
+                })
+            }
             None => {
                 let kv_metadata = match options.skip_arrow_metadata {
                     true => None,
