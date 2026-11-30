@@ -72,17 +72,26 @@ pub(crate) fn variant_from_arrays_at<'m, 'v>(
     value: &'v dyn Array,
     index: usize,
 ) -> Result<Variant<'m, 'v>> {
-    match (
-        binary_array_value(metadata, index),
-        binary_array_value(value, index),
-    ) {
-        (Some(metadata), Some(value)) => Variant::try_new(metadata, value),
-        _ => Err(ArrowError::InvalidArgumentError(format!(
-            "metadata and value fields must be binary-like arrays, instead got {} and {}",
-            metadata.data_type(),
-            value.data_type()
-        ))),
-    }
+    let (metadata, value) = variant_bytes_at(metadata, value, index)?;
+    Variant::try_new(metadata, value)
+}
+
+/// Returns the `metadata` and `value` bytes of row `index`, erroring if either array is not
+/// binary-like.
+fn variant_bytes_at<'m, 'v>(
+    metadata: &'m dyn Array,
+    value: &'v dyn Array,
+    index: usize,
+) -> Result<(&'m [u8], &'v [u8])> {
+    binary_array_value(metadata, index)
+        .zip(binary_array_value(value, index))
+        .ok_or_else(|| {
+            ArrowError::InvalidArgumentError(format!(
+                "metadata and value fields must be binary-like arrays, instead got {} and {}",
+                metadata.data_type(),
+                value.data_type()
+            ))
+        })
 }
 
 /// Returns an all-null binary `value` column of the given length.
@@ -420,6 +429,23 @@ impl VariantArray {
     /// [`MAX_NESTING_DEPTH`]: parquet_variant::MAX_NESTING_DEPTH
     /// [validated]: Variant#Validation
     pub fn try_value(&self, index: usize) -> Result<Variant<'_, '_>> {
+        self.try_value_with(index, Variant::try_new)
+    }
+
+    /// [`Self::try_value`] with only constant-cost validation of unshredded `metadata`/`value`
+    /// bytes, for a caller that reads the result only through fallible accessors such as
+    /// [`Variant::try_get_path`], which validate what they reach.
+    pub(crate) fn try_value_unvalidated(&self, index: usize) -> Result<Variant<'_, '_>> {
+        self.try_value_with(index, Variant::try_new_with_shallow_validation)
+    }
+
+    // Shared body of `try_value` and `try_value_unvalidated`; `decode` reads unshredded bytes
+    // with the validation the caller needs.
+    fn try_value_with<'a>(
+        &'a self,
+        index: usize,
+        decode: fn(&'a [u8], &'a [u8]) -> Result<Variant<'a, 'a>>,
+    ) -> Result<Variant<'a, 'a>> {
         if self.len() <= index {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "Index {index} out of bounds for VariantArray of length {}",
@@ -441,7 +467,10 @@ impl VariantArray {
                 typed_value_to_variant(typed_value, index)
             }
             // Otherwise fall back to value, if available
-            _ if value.is_valid(index) => variant_from_arrays_at(&self.metadata, value, index),
+            _ if value.is_valid(index) => {
+                let (metadata, value) = variant_bytes_at(&self.metadata, value, index)?;
+                decode(metadata, value)
+            }
             // It is technically invalid for both value and typed_value to be null,
             // but the spec specifically requires readers to return Variant::Null in this case.
             _ => Ok(Variant::Null),
