@@ -5,14 +5,16 @@
 //! Module for shredding VariantArray with a given schema.
 
 use crate::type_conversion::VariantCastMode;
-use crate::variant_array::ShreddedVariantFieldArray;
+use crate::variant_array::{ShreddedVariantFieldArray, binary_array_value};
 use crate::variant_to_arrow::{
     ArrayVariantToArrowRowBuilder, PrimitiveVariantToArrowRowBuilder,
     make_primitive_variant_to_arrow_row_builder,
 };
 use crate::{VariantArray, VariantValueArrayBuilder};
-use arrow::array::{ArrayRef, BinaryViewArray, NullBufferBuilder, StructArrayAssembler};
-use arrow::buffer::NullBuffer;
+use arrow::array::{
+    Array, ArrayRef, AsArray, BinaryViewArray, ByteView, NullBufferBuilder, StructArrayAssembler,
+};
+use arrow::buffer::{Buffer, NullBuffer};
 use arrow::compute::CastOptions;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use arrow::error::{ArrowError, Result};
@@ -77,11 +79,20 @@ pub(crate) fn shred_variant_with_options(
         NullValue::TopLevelVariant,
         VariantCastMode::Shred,
     )?;
+    // Each row's residual is at most its own value bytes, so the input's value bytes size the
+    // top-level residual; nested residuals keep growing on demand.
+    let values = array.value_column().as_ref();
+    let row_bytes = |row| binary_array_value(values, row).map_or(0, <[u8]>::len);
+    let total = (0..array.len()).map(row_bytes).sum();
+    let mut consumed = 0;
     for i in 0..array.len() {
         if array.is_null(i) {
             builder.append_null()?;
         } else {
-            builder.append_value(array.try_value(i)?)?;
+            let row = row_bytes(i);
+            builder.reserve_for_row(row, consumed, total);
+            builder.append_stored(array.try_value(i)?, StoredValue::of(values, i))?;
+            consumed += row;
         }
     }
     let (value, typed_value, nulls) = builder.finish()?;
@@ -91,6 +102,72 @@ pub(crate) fn shred_variant_with_options(
         Some(typed_value),
         nulls,
     ))
+}
+
+/// A top-level input row's value bytes, located in the input buffer that holds them, so a
+/// residual left untouched by shredding can reference them instead of copying them.
+#[derive(Clone, Copy)]
+struct StoredValue<'a> {
+    buffer: &'a Buffer,
+    offset: usize,
+    len: usize,
+}
+
+impl<'a> StoredValue<'a> {
+    /// Locates row `index` of a `Binary`, `LargeBinary` or out-of-line `BinaryView` value
+    /// column; `None` for null, inline, encoded, or `u32`-unaddressable values, which are copied.
+    fn of(values: &'a dyn Array, index: usize) -> Option<Self> {
+        if values.is_null(index) {
+            return None;
+        }
+        let (buffer, offset, len) = match values.data_type() {
+            DataType::Binary => {
+                let values = values.as_binary::<i32>();
+                let offsets = values.value_offsets();
+                let offset = offsets[index] as usize;
+                (
+                    values.values(),
+                    offset,
+                    offsets[index + 1] as usize - offset,
+                )
+            }
+            DataType::LargeBinary => {
+                let values = values.as_binary::<i64>();
+                let offsets = values.value_offsets();
+                let offset = usize::try_from(offsets[index]).ok()?;
+                let end = usize::try_from(offsets[index + 1]).ok()?;
+                (values.values(), offset, end - offset)
+            }
+            DataType::BinaryView => {
+                let values = values.as_binary_view();
+                let view = values.views()[index];
+                if (view as u32) <= 12 {
+                    return None;
+                }
+                let view = ByteView::from(view);
+                let buffer = &values.data_buffers()[view.buffer_index as usize];
+                (buffer, view.offset as usize, view.length as usize)
+            }
+            _ => return None,
+        };
+        (u32::try_from(offset + len).is_ok() && len > 12).then_some(Self {
+            buffer,
+            offset,
+            len,
+        })
+    }
+
+    /// Appends `value` to `builder`, referencing these bytes when present.
+    fn append(
+        stored: Option<Self>,
+        builder: &mut VariantValueArrayBuilder,
+        value: Variant<'_, '_>,
+    ) {
+        match stored {
+            Some(stored) => builder.append_shared(stored.buffer, stored.offset, stored.len),
+            None => builder.append_value(value),
+        }
+    }
 }
 
 /// Controls how `append_null` is encoded for a shredded `(value, typed_value)` pair.
@@ -210,12 +287,33 @@ impl VariantToShreddedVariantRowBuilder<'_> {
     }
 
     pub fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
+        self.append_stored(value, None)
+    }
+
+    /// Appends a top-level row whose bytes are `stored`, which an untouched residual references.
+    fn append_stored(
+        &mut self,
+        value: Variant<'_, '_>,
+        stored: Option<StoredValue<'_>>,
+    ) -> Result<bool> {
         use VariantToShreddedVariantRowBuilder::*;
         match self {
-            Primitive(b) => b.append_value(value),
-            Array(b) => b.append_value(value),
-            Object(b) => b.append_value(value),
+            Primitive(b) => b.append_value(value, stored),
+            Array(b) => b.append_value(value, stored),
+            Object(b) => b.append_value(value, stored),
         }
+    }
+
+    /// Makes room in this builder's own residual for a row; see
+    /// [`VariantValueArrayBuilder::reserve_for_row`].
+    fn reserve_for_row(&mut self, row: usize, consumed: usize, total: usize) {
+        use VariantToShreddedVariantRowBuilder::*;
+        let value_builder = match self {
+            Primitive(b) => &mut b.value_builder,
+            Array(b) => &mut b.value_builder,
+            Object(b) => &mut b.value_builder,
+        };
+        value_builder.reserve_for_row(row, consumed, total);
     }
 
     pub fn finish(self) -> Result<(BinaryViewArray, ArrayRef, Option<NullBuffer>)> {
@@ -256,12 +354,16 @@ impl<'a> VariantToShreddedPrimitiveVariantRowBuilder<'a> {
         self.typed_value_builder.append_null()
     }
 
-    fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
+    fn append_value(
+        &mut self,
+        value: Variant<'_, '_>,
+        stored: Option<StoredValue<'_>>,
+    ) -> Result<bool> {
         self.nulls.append_non_null();
         if self.typed_value_builder.append_value(&value)? {
             self.value_builder.append_null();
         } else {
-            self.value_builder.append_value(value);
+            StoredValue::append(stored, &mut self.value_builder, value);
         }
         Ok(true)
     }
@@ -309,7 +411,11 @@ impl<'a> VariantToShreddedArrayVariantRowBuilder<'a> {
         Ok(())
     }
 
-    fn append_value(&mut self, variant: Variant<'_, '_>) -> Result<bool> {
+    fn append_value(
+        &mut self,
+        variant: Variant<'_, '_>,
+        stored: Option<StoredValue<'_>>,
+    ) -> Result<bool> {
         // If the variant is not an array, typed_value must be null.
         // If the variant is an array, value must be null.
         match variant {
@@ -323,7 +429,7 @@ impl<'a> VariantToShreddedArrayVariantRowBuilder<'a> {
             }
             other => {
                 self.nulls.append_non_null();
-                self.value_builder.append_value(other);
+                StoredValue::append(stored, &mut self.value_builder, other);
                 self.typed_value_builder.append_null()?;
                 Ok(false)
             }
@@ -389,17 +495,37 @@ impl<'a> VariantToShreddedObjectVariantRowBuilder<'a> {
         Ok(())
     }
 
-    fn append_value(&mut self, value: Variant<'_, '_>) -> Result<bool> {
+    fn append_value(
+        &mut self,
+        value: Variant<'_, '_>,
+        stored: Option<StoredValue<'_>>,
+    ) -> Result<bool> {
         let Variant::Object(ref obj) = value else {
             // Not an object => fall back
             self.nulls.append_non_null();
-            self.value_builder.append_value(value);
+            StoredValue::append(stored, &mut self.value_builder, value);
             self.typed_value_nulls.append_null();
             for (_, typed_value_builder) in &mut self.typed_value_builders {
                 typed_value_builder.append_null()?;
             }
             return Ok(false);
         };
+
+        // A stored non-empty object without any shredded field is its own residual.
+        if let Some(stored) = stored.filter(|_| {
+            !obj.is_empty()
+                && obj
+                    .iter()
+                    .all(|(name, _)| !self.typed_value_builders.contains_key(name))
+        }) {
+            for (_, typed_value_builder) in &mut self.typed_value_builders {
+                typed_value_builder.append_null()?;
+            }
+            StoredValue::append(Some(stored), &mut self.value_builder, value);
+            self.typed_value_nulls.append_non_null();
+            self.nulls.append_non_null();
+            return Ok(true);
+        }
 
         // Route the object's fields by name as either shredded or unshredded
         let Self {
@@ -3321,5 +3447,212 @@ mod tests {
                 .collect::<Vec<bool>>();
             assert_shred_type!(data_type, expected_bits);
         }
+    }
+
+    /// Counts the bytes each test thread requests from the system allocator, so a test can
+    /// observe how much a shredding call allocates; a shrinking `realloc` requests nothing.
+    struct CountingAllocator;
+
+    std::thread_local! {
+        static ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl CountingAllocator {
+        fn charge(bytes: usize) {
+            let _ = ALLOCATED.try_with(|count| count.set(count.get() + bytes));
+        }
+    }
+
+    // SAFETY: every method forwards to `System` unchanged; counting touches only a
+    // const-initialized thread-local `Cell` without a destructor.
+    unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            Self::charge(layout.size());
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            if new_size > layout.size() {
+                Self::charge(new_size);
+            }
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// Bytes this thread requests while `work` runs, with its result.
+    fn allocated_by<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let before = ALLOCATED.get();
+        let result = work();
+        (result, ALLOCATED.get() - before)
+    }
+
+    /// Total bytes of the binary `value` column of an unshredded `array`.
+    fn value_bytes(array: &VariantArray) -> usize {
+        (0..array.len())
+            .filter_map(|row| binary_array_value(array.value_column().as_ref(), row))
+            .map(<[u8]>::len)
+            .sum()
+    }
+
+    /// Asserts that `shredded` holds exactly the logical rows of `input`.
+    fn assert_same_rows(input: &VariantArray, shredded: &VariantArray) {
+        let unshredded = crate::unshred_variant(shredded).unwrap();
+        assert_eq!(unshredded.len(), input.len());
+        for row in 0..input.len() {
+            assert_eq!(unshredded.is_null(row), input.is_null(row), "row {row}");
+            if !input.is_null(row) {
+                assert_eq!(unshredded.value(row), input.value(row), "row {row}");
+            }
+        }
+    }
+
+    /// A large residual is written into a buffer reserved from the rows it is built from
+    /// rather than grown from empty, while a mostly typed input reserves no whole-input
+    /// residual; every row keeps its logical value and physical validity.
+    #[test]
+    fn residual_encoding_reuses_storage_with_bounded_capacity() {
+        let body: &'static str = "x".repeat(64 * 1024).leak();
+        let rows = (0..32)
+            .map(|id| {
+                VariantRow::Object(vec![
+                    ("id", VariantValue::from(id as i64)),
+                    ("body", VariantValue::from(body)),
+                    (
+                        "extra",
+                        VariantValue::Object(vec![("k", VariantValue::from(true))]),
+                    ),
+                ])
+            })
+            .collect();
+        let input = build_variant_array(rows);
+        let input_bytes = value_bytes(&input);
+
+        let residual_heavy = ShreddedSchemaBuilder::new()
+            .with_path("id", &DataType::Int64)
+            .unwrap()
+            .build();
+        let (shredded, allocated) =
+            allocated_by(|| shred_variant(&input, &residual_heavy).unwrap());
+        assert_same_rows(&input, &shredded);
+        assert!(
+            shredded.value_column().nulls().is_none(),
+            "every row keeps a residual"
+        );
+        assert!(
+            allocated < input_bytes + input_bytes / 4,
+            "residual growth: {allocated} bytes for {input_bytes} input bytes"
+        );
+
+        let mostly_typed = ShreddedSchemaBuilder::new()
+            .with_path("id", &DataType::Int64)
+            .unwrap()
+            .with_path("body", &DataType::Utf8)
+            .unwrap()
+            .build();
+        let (shredded, allocated) = allocated_by(|| shred_variant(&input, &mostly_typed).unwrap());
+        assert_same_rows(&input, &shredded);
+        assert!(
+            allocated < input_bytes * 5 / 2,
+            "no whole-input residual reservation: {allocated} bytes for {input_bytes} input bytes"
+        );
+
+        // Untouched rows reference the input's value bytes; every other row is rebuilt.
+        use arrow::array::AsArray;
+        let object =
+            |fields: Vec<(&'static str, VariantValue<'static>)>| VariantRow::Object(fields);
+        let rows = vec![
+            VariantRow::Value(VariantValue::from(body)),
+            object(vec![("body", VariantValue::from(body))]),
+            object(vec![
+                ("id", VariantValue::from(1i64)),
+                ("body", VariantValue::from(body)),
+            ]),
+            object(vec![
+                ("id", VariantValue::from("one")),
+                ("body", VariantValue::from(body)),
+            ]),
+            object(vec![]),
+            VariantRow::Null,
+            VariantRow::Value(VariantValue::from(Variant::Null)),
+            VariantRow::List(vec![VariantValue::from(body), VariantValue::from(2i64)]),
+            object(vec![(
+                "nested",
+                VariantValue::Object(vec![("id", VariantValue::from(body))]),
+            )]),
+            VariantRow::Value(VariantValue::from(7i64)),
+        ];
+        let input = build_variant_array(rows);
+        let shredded = shred_variant(&input, &residual_heavy).unwrap();
+        assert_same_rows(&input, &shredded);
+        let value = shredded.value_column().as_binary_view();
+        let typed = shredded.typed_value_column().unwrap().as_struct();
+        let id = ShreddedVariantFieldArray::try_new(typed.column_by_name("id").unwrap()).unwrap();
+        let input_value = input.value_column().as_binary_view();
+        let shared = |row: usize| value.value(row).as_ptr() == input_value.value(row).as_ptr();
+        // (shared, value valid, typed object valid, id value valid, id typed valid)
+        let expected = [
+            (true, true, false, false, false),
+            (true, true, true, false, false),
+            (false, true, true, false, true),
+            (false, true, true, true, false),
+            (false, false, true, false, false),
+            (false, false, false, false, false),
+            (false, true, false, false, false),
+            (true, true, false, false, false),
+            (true, true, true, false, false),
+            (false, true, false, false, false),
+        ];
+        for (row, expected) in expected.into_iter().enumerate() {
+            let observed = (
+                value.is_valid(row) && shared(row),
+                value.is_valid(row),
+                typed.is_valid(row),
+                id.value_column().is_valid(row),
+                id.typed_value_column()
+                    .is_some_and(|column| column.is_valid(row)),
+            );
+            assert_eq!(observed, expected, "row {row}");
+        }
+        assert_eq!(
+            shred_variant(&input, &residual_heavy).unwrap().inner(),
+            shredded.inner(),
+            "shredding the same rows again builds the same arrays"
+        );
+
+        // A few untouched rows never keep a mostly unused input buffer alive.
+        let mut rows: Vec<_> = (0..8)
+            .map(|id| {
+                object(vec![
+                    ("id", VariantValue::from(id as i64)),
+                    ("body", VariantValue::from(body)),
+                ])
+            })
+            .collect();
+        rows.push(object(vec![("body", VariantValue::from(body))]));
+        let input = build_variant_array(rows);
+        let shredded = shred_variant(&input, &residual_heavy).unwrap();
+        assert_same_rows(&input, &shredded);
+        let input_buffer = input.value_column().as_binary_view().data_buffers()[0].as_ptr();
+        assert!(
+            shredded
+                .value_column()
+                .as_binary_view()
+                .data_buffers()
+                .iter()
+                .all(|buffer| buffer.as_ptr() != input_buffer),
+            "a sparsely referenced input buffer is copied rather than retained"
+        );
     }
 }
