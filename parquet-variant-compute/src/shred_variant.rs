@@ -81,7 +81,7 @@ pub(crate) fn shred_variant_with_options(
         if array.is_null(i) {
             builder.append_null()?;
         } else {
-            builder.append_value(array.value(i))?;
+            builder.append_value(array.try_value(i)?)?;
         }
     }
     let (value, typed_value, nulls) = builder.finish()?;
@@ -2356,7 +2356,8 @@ mod tests {
         let distinct_ids: &[u8] = &[0x02, 2, 0, 1, 0, 2, 4, 0x0C, 0, 0x0C, 1];
 
         for (metadata, value) in [(metadata_a, same_ids), (metadata_aa, distinct_ids)] {
-            // Full validation rejects the duplicate, but shredding only validates shallowly
+            // Full validation rejects the duplicate, and so does `shred_variant`, which fully
+            // validates each row it reads
             assert!(Variant::try_new(metadata, value).is_err());
             let input = VariantArray::from_parts(
                 Arc::new(BinaryViewArray::from_iter_values([metadata])),
@@ -2369,7 +2370,20 @@ mod tests {
                 let as_type = ShreddedSchemaBuilder::default()
                     .with_path(path, &DataType::Int8)?
                     .build();
-                let err = shred_variant(&input, &as_type).unwrap_err();
+                assert!(shred_variant(&input, &as_type).is_err());
+
+                // The shredding builder itself rejects a shallowly validated duplicate
+                let cast_options = CastOptions::default();
+                let mut builder = make_variant_to_shredded_variant_arrow_row_builder(
+                    &as_type,
+                    &cast_options,
+                    1,
+                    NullValue::TopLevelVariant,
+                    VariantCastMode::Shred,
+                )?;
+                let err = builder
+                    .append_value(Variant::new(metadata, value))
+                    .unwrap_err();
                 assert_eq!(
                     err.to_string(),
                     "Invalid argument error: Duplicate field name: a"
