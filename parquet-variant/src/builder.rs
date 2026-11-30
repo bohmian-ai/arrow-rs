@@ -80,6 +80,21 @@ impl ValueBuilder {
     pub fn new() -> Self {
         Default::default()
     }
+
+    /// Construct a ValueBuffer whose underlying `Vec` can hold `bytes` without reallocating
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self(Vec::with_capacity(bytes))
+    }
+
+    /// Like [`Self::with_capacity`], but returns an error instead of aborting when the
+    /// allocation cannot be made, so a caller can size from untrusted input byte counts.
+    pub fn try_with_capacity(bytes: usize) -> Result<Self, ArrowError> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(bytes).map_err(|e| {
+            ArrowError::MemoryError(format!("cannot reserve {bytes} variant value bytes: {e}"))
+        })?;
+        Ok(Self(buffer))
+    }
 }
 
 /// Macro to generate the match statement for each append_variant, try_append_variant, and

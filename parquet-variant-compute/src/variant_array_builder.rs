@@ -276,11 +276,39 @@ pub struct VariantValueArrayBuilder {
 impl VariantValueArrayBuilder {
     /// Create a new `VariantValueArrayBuilder` with the specified row capacity
     pub fn new(row_capacity: usize) -> Self {
+        Self::with_capacity(row_capacity, 0)
+    }
+
+    /// Create a new `VariantValueArrayBuilder` that can hold `row_capacity` rows and
+    /// `byte_capacity` value bytes without reallocating.
+    pub fn with_capacity(row_capacity: usize, byte_capacity: usize) -> Self {
         Self {
-            value_builder: ValueBuilder::new(),
+            value_builder: ValueBuilder::with_capacity(byte_capacity),
             value_offsets: Vec::with_capacity(row_capacity),
             nulls: NullBufferBuilder::new(row_capacity),
         }
+    }
+
+    /// Like [`Self::with_capacity`], but returns an error instead of aborting when the value
+    /// bytes or row offsets cannot be allocated.
+    ///
+    /// Use this when `byte_capacity` comes from the size of an input the caller has already
+    /// admitted, so an oversized request surfaces as an error rather than an abort.
+    pub fn try_with_capacity(
+        row_capacity: usize,
+        byte_capacity: usize,
+    ) -> Result<Self, ArrowError> {
+        let mut value_offsets = Vec::new();
+        value_offsets.try_reserve_exact(row_capacity).map_err(|e| {
+            ArrowError::MemoryError(format!(
+                "cannot reserve {row_capacity} variant offsets: {e}"
+            ))
+        })?;
+        Ok(Self {
+            value_builder: ValueBuilder::try_with_capacity(byte_capacity)?,
+            value_offsets,
+            nulls: NullBufferBuilder::new(row_capacity),
+        })
     }
 
     /// Build the final value array
@@ -288,7 +316,9 @@ impl VariantValueArrayBuilder {
     /// Returns a [`BinaryViewArray`] containing the serialized variant values.
     /// This can be combined with existing metadata to create a complete [`VariantArray`].
     pub fn build(mut self) -> Result<BinaryViewArray, ArrowError> {
-        let value_buffer = self.value_builder.into_inner();
+        let mut value_buffer = self.value_builder.into_inner();
+        // The array keeps the whole allocation alive, so drop any unused capacity.
+        value_buffer.shrink_to_fit();
         let mut array = binary_view_array_from_buffers(value_buffer, self.value_offsets);
         if let Some(nulls) = self.nulls.finish() {
             let (views, buffers, _) = array.into_parts();
@@ -581,6 +611,19 @@ mod test {
 
         let value_array = builder.build().unwrap();
         assert_eq!(value_array.len(), 3);
+    }
+
+    #[test]
+    fn test_variant_value_array_builder_try_with_capacity() {
+        let mut builder = VariantValueArrayBuilder::try_with_capacity(2, 64).unwrap();
+        builder.append_value(Variant::from("hello"));
+        builder.append_null();
+        let value_array = builder.build().unwrap();
+        assert_eq!(value_array.len(), 2);
+        assert!(value_array.is_null(1));
+
+        let err = VariantValueArrayBuilder::try_with_capacity(1, usize::MAX).unwrap_err();
+        assert!(matches!(err, ArrowError::MemoryError(_)), "{err}");
     }
 
     #[test]
