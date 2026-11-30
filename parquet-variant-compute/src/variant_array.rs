@@ -67,6 +67,7 @@ pub(crate) fn binary_array_value(array: &dyn Array, index: usize) -> Option<&[u8
 ///
 /// [validated]: Variant#Validation
 /// [`MAX_NESTING_DEPTH`]: parquet_variant::MAX_NESTING_DEPTH
+#[cfg(test)]
 pub(crate) fn variant_from_arrays_at<'m, 'v>(
     metadata: &'m dyn Array,
     value: &'v dyn Array,
