@@ -173,6 +173,26 @@ impl FallbackEncoder {
         })
     }
 
+    /// Reserves the exact bytes a Plain page needs for `indices` of an
+    /// offset-buffer byte array, so appending them grows the page buffer at
+    /// most once instead of doubling repeatedly.
+    ///
+    /// Only Plain encoding and offset arrays are sized: other encodings and
+    /// view or dictionary arrays keep growing as they append.
+    fn reserve_plain(&mut self, values: &dyn Array, indices: &[usize]) {
+        let FallbackEncoderImpl::Plain { buffer } = &mut self.encoder else {
+            return;
+        };
+        let bytes = match values.data_type() {
+            DataType::Utf8 => plain_gather_bytes(values.as_string::<i32>(), indices),
+            DataType::LargeUtf8 => plain_gather_bytes(values.as_string::<i64>(), indices),
+            DataType::Binary => plain_gather_bytes(values.as_binary::<i32>(), indices),
+            DataType::LargeBinary => plain_gather_bytes(values.as_binary::<i64>(), indices),
+            _ => return,
+        };
+        buffer.reserve(bytes);
+    }
+
     /// Encode `values` to the in-progress page
     fn encode<T>(&mut self, values: T, indices: &[usize])
     where
@@ -811,6 +831,9 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         indices: &[usize],
         num_values_in_batch: usize,
     ) -> Result<()> {
+        if self.dict_encoder.is_none() {
+            self.fallback.reserve_plain(values, indices);
+        }
         if let DataType::Dictionary(key, value) = values.data_type() {
             let dictionary = values.as_any_dictionary().values();
             if self.dict_encoder.as_ref().is_some_and(|encoder| {
@@ -1135,6 +1158,16 @@ fn count_within_budget_views(
         }
     }
     indices.len()
+}
+
+/// Returns the exact Plain-encoded bytes of `indices` in `values`: each
+/// value's payload plus its 4-byte length prefix.
+fn plain_gather_bytes<T: ByteArrayType>(values: &GenericByteArray<T>, indices: &[usize]) -> usize {
+    let offsets = values.value_offsets();
+    indices
+        .iter()
+        .map(|&idx| (offsets[idx + 1] - offsets[idx]).as_usize() + std::mem::size_of::<u32>())
+        .sum()
 }
 
 /// Number of leading `indices` whose cumulative plain-encoded size fits
