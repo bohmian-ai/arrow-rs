@@ -3,11 +3,11 @@
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 [package]
-name = "parquet-variant-json"
+name = "bohmian-parquet-variant-json"
 version = { workspace = true }
 license = { workspace = true }
-description = "Apache Parquet Variant to/from JSON"
-repository = { workspace = true }
+description = "Apache Parquet Variant to/from JSON (Bohmian fork of parquet-variant-json)"
+repository = "https://github.com/bohmian-ai/arrow-rs"
 authors = { workspace = true }
 keywords = ["arrow", "parquet", "variant"]
 readme = "../parquet-variant/README.md"

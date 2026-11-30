@@ -3,11 +3,11 @@
 # SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 [package]
-name = "parquet-variant"
+name = "bohmian-parquet-variant"
 version = { workspace = true }
 license = { workspace = true }
-description = "Apache Parquet Variant implementation in Rust"
-repository = { workspace = true }
+description = "Apache Parquet Variant implementation in Rust (Bohmian fork of parquet-variant)"
+repository = "https://github.com/bohmian-ai/arrow-rs"
 authors = { workspace = true }
 keywords = ["arrow", "parquet", "variant"]
 readme = "README.md"
