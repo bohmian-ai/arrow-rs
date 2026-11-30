@@ -465,6 +465,11 @@ fn test_parse_selected_row_groups_and_columns() {
 
 #[test]
 fn test_page_index_sizes() {
+    // The empty slot of the Arrow schema `ParquetMetaData` memoizes: a `OnceLock` of a schema
+    // and optional field levels, both `Arc`s
+    let memo = std::mem::size_of::<
+        std::sync::OnceLock<(arrow_schema::SchemaRef, Option<std::sync::Arc<()>>)>,
+    >();
     // test populating PageIndex by row group and column
     let temp_file = create_test_file();
 
@@ -476,9 +481,9 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_none());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 7425);
+    assert_eq!(metadata.memory_size(), 7425 + memo);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 7849);
+    assert_eq!(metadata.memory_size(), 7849 + memo);
 
     // full index
     let mut reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Required);
@@ -488,9 +493,9 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_some());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 13993);
+    assert_eq!(metadata.memory_size(), 13993 + memo);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 14417);
+    assert_eq!(metadata.memory_size(), 14417 + memo);
 
     // populate column 0 for column index and all columns for offset index
     let mut reader = ParquetMetaDataReader::new()
@@ -503,9 +508,9 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_some());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 10712);
+    assert_eq!(metadata.memory_size(), 10712 + memo);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 11136);
+    assert_eq!(metadata.memory_size(), 11136 + memo);
 
     // populate column 0 for column index and columns 0 & 2 for the offset index
     let mut reader = ParquetMetaDataReader::new()
@@ -518,9 +523,9 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_some());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 9656);
+    assert_eq!(metadata.memory_size(), 9656 + memo);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 10080);
+    assert_eq!(metadata.memory_size(), 10080 + memo);
 
     // populate only row group 1, column index gets column 0, offset index gets
     // columns 0 and 2.
@@ -534,7 +539,7 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_some());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 8222);
+    assert_eq!(metadata.memory_size(), 8222 + memo);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 8646);
+    assert_eq!(metadata.memory_size(), 8646 + memo);
 }
