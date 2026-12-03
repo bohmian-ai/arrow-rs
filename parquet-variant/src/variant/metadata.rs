@@ -198,7 +198,7 @@ impl<'m> VariantMetadata<'m> {
     }
 
     // The actual constructor, which performs only basic (constant-const) validation.
-    pub(crate) fn try_new_with_shallow_validation(bytes: &'m [u8]) -> Result<Self, ArrowError> {
+    pub fn try_new_with_shallow_validation(bytes: &'m [u8]) -> Result<Self, ArrowError> {
         let header_byte = first_byte_from_slice(bytes)?;
         let header = VariantMetadataHeader::try_new(header_byte)?;
 
@@ -327,6 +327,33 @@ impl<'m> VariantMetadata<'m> {
     /// Whether the dictionary keys are sorted and unique
     pub fn is_sorted(&self) -> bool {
         self.header.is_sorted
+    }
+
+    /// Resolves `name` to its dictionary field ID, or `None` if absent.
+    ///
+    /// Uses binary search when [`Self::is_sorted`] is true and linear scan
+    /// otherwise, validating only the dictionary entries visited.
+    pub fn try_find_field_id(&self, name: &str) -> Result<Option<u32>, ArrowError> {
+        let len = self.len();
+        if self.is_sorted() {
+            let (mut start, mut end) = (0, len);
+            while start < end {
+                let mid = start + (end - start) / 2;
+                match self.get(mid)?.cmp(name) {
+                    std::cmp::Ordering::Equal => return Ok(Some(mid as u32)),
+                    std::cmp::Ordering::Greater => end = mid,
+                    std::cmp::Ordering::Less => start = mid + 1,
+                }
+            }
+            Ok(None)
+        } else {
+            for i in 0..len {
+                if self.get(i)? == name {
+                    return Ok(Some(i as u32));
+                }
+            }
+            Ok(None)
+        }
     }
 
     /// The variant protocol version

@@ -486,6 +486,15 @@ where
     /// Returns false if there's no page left.
     fn read_new_page(&mut self) -> Result<bool> {
         loop {
+            if self.page_reader.supports_deferred_dictionary()
+                && self
+                    .page_reader
+                    .peek_next_page()?
+                    .is_some_and(|meta| meta.is_dict)
+            {
+                self.page_reader.skip_next_page()?;
+                continue;
+            }
             match self.page_reader.get_next_page()? {
                 // No more page to read
                 None => return Ok(false),

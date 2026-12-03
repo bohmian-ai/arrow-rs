@@ -4,7 +4,8 @@
 
 use arrow::{
     array::{
-        self, Array, ArrayRef, GenericListArray, GenericListViewArray, ListLikeArray, StructArray,
+        self, Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, BooleanBuilder,
+        GenericListArray, GenericListViewArray, LargeBinaryArray, ListLikeArray, StructArray,
         UInt64Array, make_array,
     },
     buffer::NullBuffer,
@@ -13,7 +14,190 @@ use arrow::{
     error::Result,
 };
 use arrow_schema::{ArrowError, DataType, FieldRef};
-use parquet_variant::{VariantPath, VariantPathElement};
+use parquet_variant::{Variant, VariantMetadata, VariantPath, VariantPathElement};
+
+/// Downcast binary column hoisted outside per-row Variant loops so `as_any()`
+/// and `TypeId` checks run once per batch instead of once per row.
+enum BinaryColumn<'a> {
+    View(&'a BinaryViewArray),
+    Binary(&'a BinaryArray),
+    Large(&'a LargeBinaryArray),
+}
+
+impl<'a> BinaryColumn<'a> {
+    fn try_new(array: &'a dyn Array) -> Option<Self> {
+        if let Some(arr) = array.as_any().downcast_ref::<BinaryViewArray>() {
+            Some(Self::View(arr))
+        } else if let Some(arr) = array.as_any().downcast_ref::<BinaryArray>() {
+            Some(Self::Binary(arr))
+        } else if let Some(arr) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+            Some(Self::Large(arr))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn value(&self, index: usize) -> &'a [u8] {
+        match self {
+            Self::View(arr) => arr.value(index),
+            Self::Binary(arr) => arr.value(index),
+            Self::Large(arr) => arr.value(index),
+        }
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> bool {
+        match self {
+            Self::View(arr) => arr.is_null(index),
+            Self::Binary(arr) => arr.is_null(index),
+            Self::Large(arr) => arr.is_null(index),
+        }
+    }
+}
+
+/// Evaluates `variant_get(input, path) IS NOT NULL` directly into a non-null
+/// [`BooleanArray`] without allocating intermediate value/string buffers.
+///
+/// Follows shredded path steps identically to [`variant_get`], and on
+/// unshredded leaves hoists binary column downcasts and caches
+/// `(metadata_bytes -> resolved_field_id)` across consecutive rows.
+pub fn variant_get_is_not_null(input: &ArrayRef, path: VariantPath<'_>) -> Result<BooleanArray> {
+    let variant_array = VariantArray::try_new(input.as_ref())?;
+    let num_rows = variant_array.len();
+    let cast_options = CastOptions::default();
+
+    let mut shredding_state = variant_array.shredding_state().clone();
+    let mut accumulated_nulls = variant_array.inner().nulls().cloned();
+    let mut path_index = 0;
+    for path_element in path.iter() {
+        match follow_shredded_path_element(&shredding_state, path_element, &cast_options)? {
+            ShreddedPathStep::Success { state, path_nulls } => {
+                if let Some(typed_value) = shredding_state.typed_value_column() {
+                    accumulated_nulls =
+                        NullBuffer::union(accumulated_nulls.as_ref(), typed_value.nulls());
+                }
+                accumulated_nulls =
+                    NullBuffer::union(accumulated_nulls.as_ref(), path_nulls.as_ref());
+                shredding_state = state;
+                path_index += 1;
+            }
+            ShreddedPathStep::Missing => {
+                return Ok(BooleanArray::from(vec![false; num_rows]));
+            }
+            ShreddedPathStep::NotShredded => {
+                let remaining = VariantPath::from(&path.path()[path_index..]);
+                let mut builder = BooleanBuilder::with_capacity(num_rows);
+                if let (Some(meta_col), Some(val_col)) = (
+                    BinaryColumn::try_new(variant_array.metadata_column().as_ref()),
+                    BinaryColumn::try_new(shredding_state.value_column().as_ref()),
+                ) {
+                    let single_field = match remaining.path().as_slice() {
+                        [VariantPathElement::Field { name }] => Some(name.as_ref()),
+                        _ => None,
+                    };
+                    let mut cached_meta: Option<(&[u8], VariantMetadata<'_>, Option<u32>)> = None;
+
+                    for i in 0..num_rows {
+                        if accumulated_nulls.as_ref().is_some_and(|n| n.is_null(i))
+                            || val_col.is_null(i)
+                        {
+                            builder.append_value(false);
+                            continue;
+                        }
+                        let meta_bytes = meta_col.value(i);
+                        let val_bytes = val_col.value(i);
+                        let found = if let Some(field_name) = single_field {
+                            let (meta, target_id) = match cached_meta {
+                                Some((prev_bytes, ref prev_meta, prev_id))
+                                    if prev_bytes == meta_bytes =>
+                                {
+                                    (prev_meta.clone(), prev_id)
+                                }
+                                _ => {
+                                    let meta = VariantMetadata::try_new_with_shallow_validation(
+                                        meta_bytes,
+                                    )?;
+                                    let id = meta.try_find_field_id(field_name)?;
+                                    cached_meta = Some((meta_bytes, meta.clone(), id));
+                                    (meta, id)
+                                }
+                            };
+                            let variant = Variant::try_new_with_metadata_and_shallow_validation(
+                                meta, val_bytes,
+                            )?;
+                            match (variant, target_id) {
+                                (Variant::Object(obj), Some(id)) => {
+                                    match obj.try_get_by_field_id_with_shallow_validation(id)? {
+                                        Some(v) => {
+                                            let v = v.with_full_validation()?;
+                                            !matches!(v, Variant::Null)
+                                        }
+                                        None => false,
+                                    }
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            let variant =
+                                Variant::try_new_with_shallow_validation(meta_bytes, val_bytes)?;
+                            match variant.try_get_path(&remaining)? {
+                                Some(v) => !matches!(v, Variant::Null),
+                                None => false,
+                            }
+                        };
+                        builder.append_value(found);
+                    }
+                } else {
+                    let target = VariantArray::from_parts(
+                        variant_array.metadata_column().clone(),
+                        shredding_state.value_column().clone(),
+                        None,
+                        accumulated_nulls,
+                    );
+                    for i in 0..num_rows {
+                        if target.is_null(i) {
+                            builder.append_value(false);
+                        } else {
+                            let v = target.try_value_unvalidated(i)?;
+                            let found = match v.try_get_path(&remaining)? {
+                                Some(val) => !matches!(val, Variant::Null),
+                                None => false,
+                            };
+                            builder.append_value(found);
+                        }
+                    }
+                }
+                return Ok(builder.finish());
+            }
+        }
+    }
+
+    // Path exhausted on a shredded or root Variant state: non-null iff not
+    // SQL-null and (either typed_value is non-null or residual value is non-null
+    // and not Variant::Null).
+    let typed_value = shredding_state.typed_value_column();
+    let target = VariantArray::from_parts(
+        variant_array.metadata_column().clone(),
+        shredding_state.value_column().clone(),
+        None,
+        accumulated_nulls.clone(),
+    );
+    let mut builder = BooleanBuilder::with_capacity(num_rows);
+    for i in 0..num_rows {
+        if accumulated_nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            builder.append_value(false);
+        } else if typed_value.is_some_and(|tv| tv.is_valid(i)) {
+            builder.append_value(true);
+        } else if target.is_null(i) {
+            builder.append_value(false);
+        } else {
+            let v = target.try_value(i)?;
+            builder.append_value(!matches!(v, Variant::Null));
+        }
+    }
+    Ok(builder.finish())
+}
 
 use crate::ShreddingState;
 use crate::variant_array::all_null_value_column;
@@ -211,63 +395,148 @@ fn shredded_get_path(
 
     // Helper that extracts the value at `path` and casts it to the requested type, or returns it as
     // an unshredded binary variant when `Variant` output is requested.
-    let shred_basic_variant =
-        |target: VariantArray, path: VariantPath<'_>, as_field: Option<&Field>| {
-            // A `VariantType` extension on `as_field` requests `Variant` output: return an
-            // unshredded binary variant instead of casting to a concrete Arrow type.
-            let requested_variant =
-                as_field.is_some_and(Field::has_valid_extension_type::<VariantType>);
+    let shred_basic_variant = |target: VariantArray,
+                               path: VariantPath<'_>,
+                               as_field: Option<&Field>| {
+        // A `VariantType` extension on `as_field` requests `Variant` output: return an
+        // unshredded binary variant instead of casting to a concrete Arrow type.
+        let requested_variant =
+            as_field.is_some_and(Field::has_valid_extension_type::<VariantType>);
 
-            // A `typed_value` in that field requests shredded output -- a `VariantArray` with
-            // `typed_value` columns. We produce only unshredded variant output. Shredded output is
-            // tracked in https://github.com/apache/arrow-rs/issues/8153. Reject such a request
-            // instead of silently dropping the shredding it asked for.
-            if requested_variant && requested_field_is_shredded(as_field) {
-                return Err(ArrowError::NotYetImplemented(
-                    "variant_get with shredded `Variant` output is not yet supported".to_string(),
-                ));
+        // A `typed_value` in that field requests shredded output -- a `VariantArray` with
+        // `typed_value` columns. We produce only unshredded variant output. Shredded output is
+        // tracked in https://github.com/apache/arrow-rs/issues/8153. Reject such a request
+        // instead of silently dropping the shredding it asked for.
+        if requested_variant && requested_field_is_shredded(as_field) {
+            return Err(ArrowError::NotYetImplemented(
+                "variant_get with shredded `Variant` output is not yet supported".to_string(),
+            ));
+        }
+
+        // Collapse any shredding back to binary. Only the `NotShredded` step below passes a
+        // non-empty `path`, and there `target` is already a plain `value` column (no
+        // `typed_value`) -- so `unshred_variant` hits its clone fast-path, with nothing deeper
+        // to shred. The builder then walks any remaining path per-row, emitting variant output
+        // because `as_type` is `None`.
+        //
+        // `try_value` below reads only primitive `typed_value`s, so nested shredding must also
+        // be collapsed before the rows are read.
+        let has_nested_typed_value = target
+            .typed_value_column()
+            .is_some_and(|typed_value| typed_value.data_type().is_nested());
+        let target = if requested_variant || has_nested_typed_value {
+            unshred_variant(&target)?
+        } else {
+            target
+        };
+
+        // Path exhausted, variant requested: return the target directly.
+        if requested_variant && path.is_empty() {
+            return Ok(ArrayRef::from(target));
+        }
+
+        let as_type = if requested_variant {
+            None
+        } else {
+            as_field.map(|f| f.data_type())
+        };
+        let walks_path = !path.is_empty();
+        let single_field = if walks_path && target.typed_value_column().is_none() {
+            match path.path().as_slice() {
+                [VariantPathElement::Field { name }] => Some(name.as_ref()),
+                _ => None,
             }
-
-            // Collapse any shredding back to binary. Only the `NotShredded` step below passes a
-            // non-empty `path`, and there `target` is already a plain `value` column (no
-            // `typed_value`) -- so `unshred_variant` hits its clone fast-path, with nothing deeper
-            // to shred. The builder then walks any remaining path per-row, emitting variant output
-            // because `as_type` is `None`.
-            //
-            // `try_value` below reads only primitive `typed_value`s, so nested shredding must also
-            // be collapsed before the rows are read.
-            let has_nested_typed_value = target
-                .typed_value_column()
-                .is_some_and(|typed_value| typed_value.data_type().is_nested());
-            let target = if requested_variant || has_nested_typed_value {
-                unshred_variant(&target)?
-            } else {
-                target
-            };
-
-            // Path exhausted, variant requested: return the target directly.
-            if requested_variant && path.is_empty() {
-                return Ok(ArrayRef::from(target));
-            }
-
-            let as_type = if requested_variant {
-                None
-            } else {
-                as_field.map(|f| f.data_type())
-            };
-            let walks_path = !path.is_empty();
+        } else {
+            None
+        };
+        if let Some(field_name) = single_field
+            && let (Some(meta_col), Some(val_col)) = (
+                BinaryColumn::try_new(target.metadata_column().as_ref()),
+                BinaryColumn::try_new(target.value_column().as_ref()),
+            )
+        {
+            // Fast path for single-field unshredded path lookup: hoist
+            // binary column downcasts out of the loop and cache
+            // `(metadata_bytes -> resolved_field_id)` across consecutive
+            // rows.
             let mut builder = make_variant_to_arrow_row_builder(
                 target.metadata_column(),
-                path,
+                VariantPath::default(),
                 as_type,
                 cast_options,
                 target.len(),
             )?;
-            // A row that cannot be read is invalid input, not a failed cast, so it is an error
-            // even when `cast_options.safe` is set.
-            // With a path left to walk, each row is read with constant-cost checks and the
-            // path builder validates only what the path reaches, so a lookup costs the path's
-            // depth rather than the row's whole Variant.
+            let target_nulls = target.inner().nulls();
+            let mut cached_meta: Option<(&[u8], VariantMetadata<'_>, Option<u32>)> = None;
+
+            for i in 0..target.len() {
+                if target_nulls.is_some_and(|n| n.is_null(i)) || val_col.is_null(i) {
+                    builder.append_null()?;
+                    continue;
+                }
+                let meta_bytes = meta_col.value(i);
+                let val_bytes = val_col.value(i);
+                let (meta, target_id) = match cached_meta {
+                    Some((prev_bytes, ref prev_meta, prev_id)) if prev_bytes == meta_bytes => {
+                        (prev_meta.clone(), prev_id)
+                    }
+                    _ => {
+                        let meta = VariantMetadata::try_new_with_shallow_validation(meta_bytes)?;
+                        let id = meta.try_find_field_id(field_name)?;
+                        cached_meta = Some((meta_bytes, meta.clone(), id));
+                        (meta, id)
+                    }
+                };
+                let variant =
+                    Variant::try_new_with_metadata_and_shallow_validation(meta, val_bytes)?;
+                match (variant, target_id) {
+                    (Variant::Object(obj), Some(id)) => {
+                        if let Some(v) = obj.try_get_by_field_id_with_shallow_validation(id)? {
+                            builder.append_value(v.with_full_validation()?)?;
+                        } else {
+                            builder.append_null()?;
+                        }
+                    }
+                    _ => {
+                        builder.append_null()?;
+                    }
+                }
+            }
+            return builder.finish();
+        }
+
+        let mut builder = make_variant_to_arrow_row_builder(
+            target.metadata_column(),
+            path,
+            as_type,
+            cast_options,
+            target.len(),
+        )?;
+        // A row that cannot be read is invalid input, not a failed cast, so it is an error
+        // even when `cast_options.safe` is set.
+        // With a path left to walk, each row is read with constant-cost checks and the
+        // path builder validates only what the path reaches, so a lookup costs the path's
+        // depth rather than the row's whole Variant.
+        if walks_path
+            && target.typed_value_column().is_none()
+            && let (Some(meta_col), Some(val_col)) = (
+                BinaryColumn::try_new(target.metadata_column().as_ref()),
+                BinaryColumn::try_new(target.value_column().as_ref()),
+            )
+        {
+            let target_nulls = target.inner().nulls();
+            for i in 0..target.len() {
+                if target_nulls.is_some_and(|n| n.is_null(i)) || val_col.is_null(i) {
+                    builder.append_null()?;
+                } else {
+                    let v = Variant::try_new_with_shallow_validation(
+                        meta_col.value(i),
+                        val_col.value(i),
+                    )?;
+                    builder.append_value(v)?;
+                }
+            }
+        } else {
             for i in 0..target.len() {
                 if target.is_null(i) {
                     builder.append_null()?;
@@ -277,8 +546,9 @@ fn shredded_get_path(
                     builder.append_value(target.try_value(i)?)?;
                 }
             }
-            builder.finish()
-        };
+        }
+        builder.finish()
+    };
 
     // Peel away the prefix of path elements that traverses the shredded parts of this variant
     // column. Shredding will traverse the rest of the path on a per-row basis.

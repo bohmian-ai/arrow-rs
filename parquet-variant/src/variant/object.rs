@@ -387,6 +387,43 @@ impl<'m, 'v> VariantObject<'m, 'v> {
         Ok(None)
     }
 
+    /// Looks up a field by its pre-resolved dictionary `field_id` without
+    /// decoding or UTF-8 validating sibling field names.
+    ///
+    /// When `self.metadata.is_sorted()` is true, object field IDs are strictly
+    /// ascending in numeric order so binary search compares integers directly.
+    /// Otherwise scans the object's field IDs linearly.
+    pub fn try_get_by_field_id_with_shallow_validation(
+        &self,
+        target_id: u32,
+    ) -> Result<Option<Variant<'m, 'v>>, ArrowError> {
+        let byte_range = self.header.field_ids_start_byte() as _..self.first_field_offset_byte as _;
+        let field_id_bytes = slice_from_slice(self.value, byte_range)?;
+        let len = self.len();
+        if self.metadata.is_sorted() {
+            let (mut start, mut end) = (0, len);
+            while start < end {
+                let mid = start + (end - start) / 2;
+                let id = self.header.field_id_size.unpack_u32(field_id_bytes, mid)?;
+                match id.cmp(&target_id) {
+                    std::cmp::Ordering::Equal => {
+                        return self.try_field_with_shallow_validation(mid).map(Some);
+                    }
+                    std::cmp::Ordering::Greater => end = mid,
+                    std::cmp::Ordering::Less => start = mid + 1,
+                }
+            }
+            Ok(None)
+        } else {
+            for i in 0..len {
+                if self.header.field_id_size.unpack_u32(field_id_bytes, i)? == target_id {
+                    return self.try_field_with_shallow_validation(i).map(Some);
+                }
+            }
+            Ok(None)
+        }
+    }
+
     /// Get a field's name by index in `0..self.len()`
     ///
     /// # Panics
