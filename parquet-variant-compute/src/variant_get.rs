@@ -30,10 +30,11 @@ impl<'a> BinaryColumn<'a> {
             Some(Self::View(arr))
         } else if let Some(arr) = array.as_any().downcast_ref::<BinaryArray>() {
             Some(Self::Binary(arr))
-        } else if let Some(arr) = array.as_any().downcast_ref::<LargeBinaryArray>() {
-            Some(Self::Large(arr))
         } else {
-            None
+            array
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .map(Self::Large)
         }
     }
 
@@ -59,10 +60,22 @@ impl<'a> BinaryColumn<'a> {
 /// Evaluates `variant_get(input, path) IS NOT NULL` directly into a non-null
 /// [`BooleanArray`] without allocating intermediate value/string buffers.
 ///
+/// When `json_null_is_sql_null` is `false` (Variant output semantics), an
+/// explicit JSON `null` (`Variant::Null`) is a valid non-null Variant value and
+/// evaluates to `true`; only missing paths and SQL-null inputs evaluate to
+/// `false`. When `json_null_is_sql_null` is `true` (text-extraction semantics),
+/// `Variant::Null` maps to SQL `NULL` and evaluates to `false`.
+///
 /// Follows shredded path steps identically to [`variant_get`], and on
 /// unshredded leaves hoists binary column downcasts and caches
 /// `(metadata_bytes -> resolved_field_id)` across consecutive rows.
-pub fn variant_get_is_not_null(input: &ArrayRef, path: VariantPath<'_>) -> Result<BooleanArray> {
+pub fn variant_get_is_not_null(
+    input: &ArrayRef,
+    path: VariantPath<'_>,
+    json_null_is_sql_null: bool,
+) -> Result<BooleanArray> {
+    let is_present_variant =
+        |v: &Variant<'_, '_>| !json_null_is_sql_null || !matches!(v, Variant::Null);
     let variant_array = VariantArray::try_new(input.as_ref())?;
     let num_rows = variant_array.len();
     let cast_options = CastOptions::default();
@@ -131,7 +144,7 @@ pub fn variant_get_is_not_null(input: &ArrayRef, path: VariantPath<'_>) -> Resul
                                     match obj.try_get_by_field_id_with_shallow_validation(id)? {
                                         Some(v) => {
                                             let v = v.with_full_validation()?;
-                                            !matches!(v, Variant::Null)
+                                            is_present_variant(&v)
                                         }
                                         None => false,
                                     }
@@ -142,7 +155,7 @@ pub fn variant_get_is_not_null(input: &ArrayRef, path: VariantPath<'_>) -> Resul
                             let variant =
                                 Variant::try_new_with_shallow_validation(meta_bytes, val_bytes)?;
                             match variant.try_get_path(&remaining)? {
-                                Some(v) => !matches!(v, Variant::Null),
+                                Some(v) => is_present_variant(&v),
                                 None => false,
                             }
                         };
@@ -161,7 +174,7 @@ pub fn variant_get_is_not_null(input: &ArrayRef, path: VariantPath<'_>) -> Resul
                         } else {
                             let v = target.try_value_unvalidated(i)?;
                             let found = match v.try_get_path(&remaining)? {
-                                Some(val) => !matches!(val, Variant::Null),
+                                Some(val) => is_present_variant(&val),
                                 None => false,
                             };
                             builder.append_value(found);
@@ -193,7 +206,7 @@ pub fn variant_get_is_not_null(input: &ArrayRef, path: VariantPath<'_>) -> Resul
             builder.append_value(false);
         } else {
             let v = target.try_value(i)?;
-            builder.append_value(!matches!(v, Variant::Null));
+            builder.append_value(is_present_variant(&v));
         }
     }
     Ok(builder.finish())
@@ -6032,5 +6045,88 @@ mod test {
             });
         let err = variant_get(&shredded, options).unwrap_err();
         assert!(matches!(err, ArrowError::CastError(_)), "{err}");
+    }
+
+    #[test]
+    fn test_variant_get_is_not_null_preserves_json_null_vs_sql_null() {
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(r#"{"a": null}"#),
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"b": 2}"#),
+            None,
+        ]));
+        let unshredded: ArrayRef = json_to_variant(&json).unwrap().into();
+        let path = VariantPath::from(vec![parquet_variant::VariantPathElement::from("a")]);
+
+        // Ordinary Variant extraction keeps JSON null as a valid Variant::Null row.
+        let ordinary = variant_get(&unshredded, GetOptions::new_with_path(path.clone())).unwrap();
+        let expected_variant = arrow::compute::is_not_null(&ordinary).unwrap();
+        assert_eq!(
+            expected_variant,
+            BooleanArray::from(vec![true, true, false, false])
+        );
+        let expected_text = BooleanArray::from(vec![false, true, false, false]);
+
+        assert_eq!(
+            super::variant_get_is_not_null(&unshredded, path.clone(), false).unwrap(),
+            expected_variant
+        );
+        assert_eq!(
+            super::variant_get_is_not_null(&unshredded, path.clone(), true).unwrap(),
+            expected_text
+        );
+
+        // Shredded struct case: fused validity must match ordinary `variant_get`
+        // (canonicalized via `unshred_variant`) for Variant mode and treat
+        // Variant::Null as SQL null for text mode.
+        let shred_type = DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into());
+        let shredded: ArrayRef = shred_variant(&json_to_variant(&json).unwrap(), &shred_type)
+            .unwrap()
+            .into();
+        let ordinary_shredded =
+            variant_get(&shredded, GetOptions::new_with_path(path.clone())).unwrap();
+        let ordinary_shredded_canonical: ArrayRef =
+            crate::unshred_variant(&VariantArray::try_new(ordinary_shredded.as_ref()).unwrap())
+                .unwrap()
+                .into();
+        let expected_shredded_variant =
+            arrow::compute::is_not_null(&ordinary_shredded_canonical).unwrap();
+        assert_eq!(
+            super::variant_get_is_not_null(&shredded, path.clone(), false).unwrap(),
+            expected_shredded_variant
+        );
+        assert_eq!(
+            super::variant_get_is_not_null(&shredded, path, true).unwrap(),
+            expected_text
+        );
+
+        // Nested unshredded path case.
+        let nested_json: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(r#"{"a": {"b": null}}"#),
+            Some(r#"{"a": {"b": "ok"}}"#),
+            Some(r#"{"a": {}}"#),
+            Some(r#"{"a": null}"#),
+            None,
+        ]));
+        let nested: ArrayRef = json_to_variant(&nested_json).unwrap().into();
+        let nested_path = VariantPath::from(vec![
+            parquet_variant::VariantPathElement::from("a"),
+            parquet_variant::VariantPathElement::from("b"),
+        ]);
+        let ordinary_nested =
+            variant_get(&nested, GetOptions::new_with_path(nested_path.clone())).unwrap();
+        let expected_nested_variant = arrow::compute::is_not_null(&ordinary_nested).unwrap();
+        assert_eq!(
+            expected_nested_variant,
+            BooleanArray::from(vec![true, true, false, false, false])
+        );
+        assert_eq!(
+            super::variant_get_is_not_null(&nested, nested_path.clone(), false).unwrap(),
+            expected_nested_variant
+        );
+        assert_eq!(
+            super::variant_get_is_not_null(&nested, nested_path, true).unwrap(),
+            BooleanArray::from(vec![false, true, false, false, false])
+        );
     }
 }
