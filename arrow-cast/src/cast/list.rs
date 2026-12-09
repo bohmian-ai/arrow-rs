@@ -13,7 +13,7 @@ use arrow_buffer::ScalarBuffer;
 pub(crate) fn cast_values_to_list<O: OffsetSizeTrait>(
     array: &dyn Array,
     to: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     if array.len() > O::MAX_OFFSET {
         return Err(ArrowError::ComputeError(format!(
@@ -22,7 +22,7 @@ pub(crate) fn cast_values_to_list<O: OffsetSizeTrait>(
             to.data_type()
         )));
     }
-    let values = cast_with_options(array, to.data_type(), cast_options)?;
+    let values = cast_with_context(array, to.data_type(), cast_options)?;
     let offsets = OffsetBuffer::from_repeated_length(1, values.len());
     let list = GenericListArray::<O>::try_new(to.clone(), offsets, values, None)?;
     Ok(Arc::new(list))
@@ -32,7 +32,7 @@ pub(crate) fn cast_values_to_list<O: OffsetSizeTrait>(
 pub(crate) fn cast_values_to_list_view<O: OffsetSizeTrait>(
     array: &dyn Array,
     to: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     if array.len() > O::MAX_OFFSET {
         return Err(ArrowError::ComputeError(format!(
@@ -41,7 +41,7 @@ pub(crate) fn cast_values_to_list_view<O: OffsetSizeTrait>(
             to.data_type()
         )));
     }
-    let values = cast_with_options(array, to.data_type(), cast_options)?;
+    let values = cast_with_context(array, to.data_type(), cast_options)?;
     let offsets = (0..values.len())
         .map(|index| O::usize_as(index))
         .collect::<Vec<O>>();
@@ -62,16 +62,16 @@ pub(crate) fn cast_values_to_list_view<O: OffsetSizeTrait>(
 pub(crate) fn cast_single_element_fixed_size_list_to_values(
     array: &dyn Array,
     to: &DataType,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     let values = array.as_fixed_size_list().values();
-    cast_with_options(values, to, cast_options)
+    cast_with_context(values, to, cast_options)
 }
 
 fn cast_fixed_size_list_to_list_inner<OffsetSize: OffsetSizeTrait, const IS_LIST_VIEW: bool>(
     array: &dyn Array,
     to: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     let array = array.as_fixed_size_list();
     let DataType::FixedSizeList(inner_field, size) = array.data_type() else {
@@ -80,7 +80,7 @@ fn cast_fixed_size_list_to_list_inner<OffsetSize: OffsetSizeTrait, const IS_LIST
     let array = if to != inner_field {
         // To transform inner type, can first cast to FSL with new inner type.
         let fsl_to = DataType::FixedSizeList(to.clone(), *size);
-        let array = cast_with_options(array, &fsl_to, cast_options)?;
+        let array = cast_with_context(array, &fsl_to, cast_options)?;
         array.as_fixed_size_list().clone()
     } else {
         array.clone()
@@ -101,7 +101,7 @@ fn cast_fixed_size_list_to_list_inner<OffsetSize: OffsetSizeTrait, const IS_LIST
 pub(crate) fn cast_fixed_size_list_to_list<OffsetSize: OffsetSizeTrait>(
     array: &dyn Array,
     to: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     cast_fixed_size_list_to_list_inner::<OffsetSize, false>(array, to, cast_options)
 }
@@ -110,7 +110,7 @@ pub(crate) fn cast_fixed_size_list_to_list<OffsetSize: OffsetSizeTrait>(
 pub(crate) fn cast_fixed_size_list_to_list_view<OffsetSize: OffsetSizeTrait>(
     array: &dyn Array,
     to: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     cast_fixed_size_list_to_list_inner::<OffsetSize, true>(array, to, cast_options)
 }
@@ -122,7 +122,7 @@ pub(crate) fn cast_list_to_fixed_size_list<OffsetSize>(
     array: &dyn Array,
     field: &FieldRef,
     size: i32,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError>
 where
     OffsetSize: OffsetSizeTrait,
@@ -200,7 +200,12 @@ where
     };
 
     // Cast the inner values if necessary
-    let values = cast_with_options(values.as_ref(), field.data_type(), cast_options)?;
+    let values = cast_field_with_context(
+        values.as_ref(),
+        item(array.data_type()),
+        field,
+        cast_options,
+    )?;
 
     let nulls = null_builder.build();
     // Degenerate case where we may lose length information if there isn't a null
@@ -218,7 +223,7 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
     array: &dyn Array,
     field: &FieldRef,
     size: i32,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     let array = array.as_list_view::<O>();
 
@@ -266,7 +271,12 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
     }
 
     let values = make_array(mutable.freeze());
-    let values = cast_with_options(values.as_ref(), field.data_type(), cast_options)?;
+    let values = cast_field_with_context(
+        values.as_ref(),
+        item(array.data_type()),
+        field,
+        cast_options,
+    )?;
 
     let nulls = null_builder.build();
     // Degenerate case where we may lose length information if there isn't a null
@@ -279,15 +289,28 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
     Ok(Arc::new(array))
 }
 
+/// The item field of the list type `data_type`, which carries the item's
+/// extension type.
+fn item(data_type: &DataType) -> &Field {
+    match data_type {
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::FixedSizeList(item, _) => item,
+        _ => unreachable!("a list array has a list type"),
+    }
+}
+
 /// Casting between list arrays of same offset size; we cast only the inner type.
 pub(crate) fn cast_list_values<O: OffsetSizeTrait>(
     array: &dyn Array,
     to: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     let list = array.as_list::<O>();
     let (offsets, values) = list_visible_values(list);
-    let values = cast_with_options(&values, to.data_type(), cast_options)?;
+    let values = cast_field_with_context(&values, item(list.data_type()), to, cast_options)?;
     Ok(Arc::new(GenericListArray::<O>::try_new(
         to.clone(),
         offsets,
@@ -356,11 +379,11 @@ fn list_view_visible_values<O: OffsetSizeTrait>(
 pub(crate) fn cast_list_view_values<O: OffsetSizeTrait>(
     array: &dyn Array,
     to: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     let list = array.as_list_view::<O>();
     let (offsets, values) = list_view_visible_values(list);
-    let values = cast_with_options(&values, to.data_type(), cast_options)?;
+    let values = cast_with_context(&values, to.data_type(), cast_options)?;
     Ok(Arc::new(GenericListViewArray::<O>::try_new(
         to.clone(),
         offsets,
@@ -374,7 +397,7 @@ pub(crate) fn cast_list_view_values<O: OffsetSizeTrait>(
 pub(crate) fn cast_list<I: OffsetSizeTrait, O: OffsetSizeTrait>(
     array: &dyn Array,
     field: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     let list = array.as_list::<I>();
     let (offsets, values) = list_visible_values(list);
@@ -389,7 +412,7 @@ pub(crate) fn cast_list<I: OffsetSizeTrait, O: OffsetSizeTrait>(
     }
 
     // Recursively cast values
-    let values = cast_with_options(&values, field.data_type(), cast_options)?;
+    let values = cast_field_with_context(&values, item(list.data_type()), field, cast_options)?;
     let offsets: Vec<_> = offsets.iter().map(|x| O::usize_as(x.as_usize())).collect();
 
     // Safety: valid offsets and checked for overflow
@@ -407,7 +430,7 @@ pub(crate) fn cast_list<I: OffsetSizeTrait, O: OffsetSizeTrait>(
 pub(crate) fn cast_list_view_to_list<I, O>(
     array: &dyn Array,
     to: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError>
 where
     I: OffsetSizeTrait,
@@ -453,7 +476,7 @@ where
     // Form a contiguous values array
     let take_indices = PrimitiveArray::<O>::from_iter_values(take_indices);
     let values = arrow_select::take::take(list_view.values(), &take_indices, None)?;
-    let values = cast_with_options(&values, to.data_type(), cast_options)?;
+    let values = cast_field_with_context(&values, item(list_view.data_type()), to, cast_options)?;
 
     Ok(Arc::new(GenericListArray::<O::Native>::try_new(
         to.clone(),
@@ -467,13 +490,13 @@ where
 pub(crate) fn cast_list_view<I: OffsetSizeTrait, O: OffsetSizeTrait>(
     array: &dyn Array,
     to_field: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     let list_view = array.as_list_view::<I>();
     let (offsets, values) = list_view_visible_values(list_view);
 
     // Recursively cast values
-    let values = cast_with_options(&values, to_field.data_type(), cast_options)?;
+    let values = cast_with_context(&values, to_field.data_type(), cast_options)?;
 
     let offsets = offsets
         .iter()
@@ -517,7 +540,7 @@ pub(crate) fn cast_list_view<I: OffsetSizeTrait, O: OffsetSizeTrait>(
 pub(crate) fn cast_list_to_list_view<I: OffsetSizeTrait, O: OffsetSizeTrait>(
     array: &dyn Array,
     to_field: &FieldRef,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError> {
     let list = array.as_list::<I>();
     let (offsets, values) = list_visible_values(list);
@@ -541,7 +564,7 @@ pub(crate) fn cast_list_to_list_view<I: OffsetSizeTrait, O: OffsetSizeTrait>(
         view_offsets.push(O::usize_as(offset));
         sizes.push(O::usize_as(size));
     }
-    let values = cast_with_options(&values, to_field.data_type(), cast_options)?;
+    let values = cast_with_context(&values, to_field.data_type(), cast_options)?;
     let array = GenericListViewArray::<O>::try_new(
         to_field.clone(),
         view_offsets.into(),
@@ -550,4 +573,258 @@ pub(crate) fn cast_list_to_list_view<I: OffsetSizeTrait, O: OffsetSizeTrait>(
         nulls,
     )?;
     Ok(Arc::new(array))
+}
+
+/// A list, large list, list view, large list view or map array as Arrow C++
+/// reads it when it casts one as a list.
+///
+/// C++ reads a list view's offsets as list offsets and ignores its sizes,
+/// reading one offset past its length. The Rust array holds no such offset,
+/// so the end of the last view stands for it.
+struct CppList {
+    /// The `len + 1` offsets C++ reads.
+    offsets: Vec<i64>,
+    /// Whether the array is a slice of a longer one: C++ selects the values
+    /// of a list with a nonzero array offset and converts every value of one
+    /// with a zero offset. A Rust array keeps no array offset, so a slice is
+    /// recognized by an offsets buffer that starts inside its allocation.
+    sliced: bool,
+    /// The child array, unsliced.
+    values: ArrayRef,
+}
+
+impl CppList {
+    /// Reads `array`, which is of a list-like type.
+    fn new(array: &dyn Array) -> Self {
+        fn list<O: OffsetSizeTrait>(array: &GenericListArray<O>) -> CppList {
+            CppList {
+                offsets: array
+                    .offsets()
+                    .iter()
+                    .map(|o| o.as_usize() as i64)
+                    .collect(),
+                sliced: array.offsets().inner().inner().ptr_offset() != 0,
+                values: array.values().clone(),
+            }
+        }
+        fn view<O: OffsetSizeTrait>(array: &GenericListViewArray<O>) -> CppList {
+            let mut offsets: Vec<i64> = array
+                .offsets()
+                .iter()
+                .map(|o| o.as_usize() as i64)
+                .collect();
+            let end = array.len().checked_sub(1).map_or(0, |last| {
+                (array.offsets()[last].as_usize() + array.sizes()[last].as_usize()) as i64
+            });
+            offsets.push(end);
+            CppList {
+                offsets,
+                sliced: array.offsets().inner().ptr_offset() != 0,
+                values: array.values().clone(),
+            }
+        }
+        match array.data_type() {
+            DataType::List(_) => list(array.as_list::<i32>()),
+            DataType::LargeList(_) => list(array.as_list::<i64>()),
+            DataType::ListView(_) => view(array.as_list_view::<i32>()),
+            DataType::LargeListView(_) => view(array.as_list_view::<i64>()),
+            DataType::Map(..) => {
+                let map = array.as_map();
+                CppList {
+                    offsets: map.offsets().iter().map(|o| *o as i64).collect(),
+                    sliced: map.offsets().inner().inner().ptr_offset() != 0,
+                    values: Arc::new(map.entries().clone()),
+                }
+            }
+            _ => unreachable!("only list-like arrays are cast as lists"),
+        }
+    }
+
+    /// The offsets and values of the list C++ `CastList::HandleOffsets`
+    /// makes: a slice keeps the values from its first offset, as many as its
+    /// last offset counts, and rebases its offsets on the first.
+    ///
+    /// # Errors
+    ///
+    /// [`ArrowError::CastError`] (C++ `Invalid`) when the last offset exceeds
+    /// `max`, the largest offset of the target, and when the offsets C++
+    /// reads do not delimit lists of the values, as the offsets of list views
+    /// that are not in list order may not.
+    fn select(
+        self,
+        from: &DataType,
+        to: &DataType,
+        max: i64,
+    ) -> Result<(Vec<i64>, ArrayRef), ArrowError> {
+        let Self {
+            mut offsets,
+            sliced,
+            mut values,
+        } = self;
+        let end = offsets[offsets.len() - 1];
+        if end > max {
+            return Err(ArrowError::CastError(format!(
+                "Array of type {from} too large to convert to {to}"
+            )));
+        }
+        let first = offsets[0];
+        let ordered = |offsets: &[i64], len: usize| {
+            offsets.windows(2).all(|w| w[0] <= w[1]) && offsets[offsets.len() - 1] as usize <= len
+        };
+        if sliced && first as usize <= values.len() {
+            let first_index = first as usize;
+            values = values.slice(first_index, (values.len() - first_index).min(end as usize));
+            offsets.iter_mut().for_each(|offset| *offset -= first);
+        }
+        if !ordered(&offsets, values.len()) {
+            return Err(ArrowError::CastError(format!(
+                "The offsets Arrow C++ reads from the {from} array do not delimit lists of its values"
+            )));
+        }
+        Ok((offsets, values))
+    }
+}
+
+/// Casts a list, large list, list view or large list view array to a list or
+/// large list, or a map array to a list, large list or map, as Arrow C++
+/// `CastList` and `CastMap` do: the offsets select values as
+/// [`CppList::select`] describes, then the values convert. A map converts its
+/// keys and values by position into the two fields of the target's struct,
+/// whose entries have no nulls, and takes the target's sort flag.
+///
+/// # Errors
+///
+/// The errors of [`CppList::select`], [`ArrowError::SchemaError`] (C++
+/// `TypeError`) for a map cast to a list of other than a struct of two
+/// fields, and any error of converting the values.
+pub(crate) fn conversion_list(
+    array: &dyn Array,
+    to_type: &DataType,
+    cast_options: &CastContext,
+) -> Result<ArrayRef, ArrowError> {
+    let from_type = array.data_type();
+    let max = match to_type {
+        DataType::LargeList(_) => i64::MAX,
+        _ => i32::MAX as i64,
+    };
+    let (offsets, values) = CppList::new(array).select(from_type, to_type, max)?;
+    let (DataType::List(target) | DataType::LargeList(target) | DataType::Map(target, _)) = to_type
+    else {
+        unreachable!("the dispatcher casts lists to lists and maps")
+    };
+    let values = match from_type {
+        DataType::Map(..) => {
+            let DataType::Struct(fields) = target.data_type() else {
+                return Err(map_entries(to_type));
+            };
+            let [key, value] = fields.iter().collect::<Vec<_>>()[..] else {
+                return Err(map_entries(to_type));
+            };
+            let entries = values.as_struct();
+            let from = entries.fields();
+            let keys = cast_field_with_context(entries.column(0), &from[0], key, cast_options)?;
+            let values = cast_field_with_context(entries.column(1), &from[1], value, cast_options)?;
+            Arc::new(StructArray::try_new(
+                fields.clone(),
+                vec![keys, values],
+                None,
+            )?)
+        }
+        _ => cast_field_with_context(&values, item(from_type), target, cast_options)?,
+    };
+    let nulls = array.nulls().cloned();
+    Ok(match to_type {
+        DataType::LargeList(_) => Arc::new(LargeListArray::try_new(
+            target.clone(),
+            OffsetBuffer::new(offsets.into()),
+            values,
+            nulls,
+        )?),
+        DataType::List(_) => Arc::new(ListArray::try_new(
+            target.clone(),
+            OffsetBuffer::new(offsets.iter().map(|o| *o as i32).collect()),
+            values,
+            nulls,
+        )?),
+        DataType::Map(_, sorted) => Arc::new(MapArray::try_new(
+            target.clone(),
+            OffsetBuffer::new(offsets.iter().map(|o| *o as i32).collect()),
+            values.as_struct().clone(),
+            nulls,
+            *sorted,
+        )?),
+        _ => unreachable!("matched above"),
+    })
+}
+
+/// The Arrow C++ type error of a map cast to a list of other than a struct
+/// of two fields.
+pub(crate) fn map_entries(to_type: &DataType) -> ArrowError {
+    ArrowError::SchemaError(format!(
+        "Map type must be cast to a list<struct> with exactly two fields, not {to_type}"
+    ))
+}
+
+/// Casts a list, large list, list view or large list view array to a fixed
+/// size list as Arrow C++ `CastVarToFixedList` does: every list that is not
+/// null must hold `size` values, every value of the child converts before
+/// any is selected, and the lists then select their values.
+///
+/// # Errors
+///
+/// [`ArrowError::CastError`] (C++ `Invalid`) for a list of another size, and
+/// any error of converting the values.
+pub(crate) fn conversion_list_to_fixed_size_list(
+    array: &dyn Array,
+    field: &FieldRef,
+    size: i32,
+    cast_options: &CastContext,
+) -> Result<ArrayRef, ArrowError> {
+    let CppList {
+        offsets, values, ..
+    } = CppList::new(array);
+    let width = size as i64;
+    let mut expected = offsets[0] + width;
+    let mut nulls_have_correct_length = true;
+    for (i, &end) in offsets.iter().enumerate().skip(1) {
+        if array.is_null(i - 1) {
+            nulls_have_correct_length &= end == expected;
+            expected = end + width;
+        } else if end != expected {
+            return Err(ArrowError::CastError(
+                "ListType can only be casted to FixedSizeListType if the lists are all the \
+                 expected size."
+                    .to_string(),
+            ));
+        } else {
+            expected += width;
+        }
+    }
+    let values = cast_field_with_context(&values, item(array.data_type()), field, cast_options)?;
+    let len = array.len() * size as usize;
+    let values = if array.null_count() > 0 && !nulls_have_correct_length {
+        let indices: UInt64Array = (0..array.len())
+            .flat_map(|i| {
+                let start = (!array.is_null(i)).then(|| offsets[i] as u64);
+                (0..size as u64).map(move |j| start.map(|start| start + j))
+            })
+            .collect();
+        take(&values, &indices, None)?
+    } else {
+        let start = offsets[0] as usize;
+        if start + len > values.len() {
+            return Err(ArrowError::CastError(format!(
+                "The offsets of the {} array do not delimit lists of its values",
+                array.data_type()
+            )));
+        }
+        values.slice(start, len)
+    };
+    Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+        field.clone(),
+        size,
+        values,
+        array.nulls().cloned(),
+        array.len(),
+    )?))
 }

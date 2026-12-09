@@ -8,7 +8,7 @@ use crate::cast::*;
 pub(crate) fn cast_map_values(
     from: &MapArray,
     to_data_type: &DataType,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
     to_ordered: bool,
 ) -> Result<ArrayRef, ArrowError> {
     let DataType::Map(entries_field, _) = to_data_type else {
@@ -28,8 +28,19 @@ pub(crate) fn cast_map_values(
     let entries = from
         .entries()
         .slice(first.as_usize(), (offsets.last() - first).as_usize());
-    let key_array = cast_with_options(entries.column(0), key_field.data_type(), cast_options)?;
-    let value_array = cast_with_options(entries.column(1), value_field.data_type(), cast_options)?;
+    let entry_fields = entries.fields();
+    let key_array = cast_field_with_context(
+        entries.column(0),
+        &entry_fields[0],
+        &key_field,
+        cast_options,
+    )?;
+    let value_array = cast_field_with_context(
+        entries.column(1),
+        &entry_fields[1],
+        &value_field,
+        cast_options,
+    )?;
 
     Ok(Arc::new(MapArray::try_new(
         entries_field.clone(),
@@ -42,6 +53,29 @@ pub(crate) fn cast_map_values(
         from.nulls().cloned(),
         to_ordered,
     )?))
+}
+
+/// Casts `from` to a fixed size list as Arrow C++ does, as the list of its
+/// entries cast to a list of structs.
+///
+/// # Errors
+///
+/// The errors of [`conversion_list_to_fixed_size_list`].
+pub(crate) fn conversion_map_to_fixed_size_list(
+    from: &MapArray,
+    field: &FieldRef,
+    size: i32,
+    cast_options: &CastContext,
+) -> Result<ArrayRef, ArrowError> {
+    let entries = from.entries();
+    let item = Field::new("entries", entries.data_type().clone(), false);
+    let list = ListArray::try_new(
+        Arc::new(item),
+        from.offsets().clone(),
+        Arc::new(entries.clone()),
+        from.nulls().cloned(),
+    )?;
+    conversion_list_to_fixed_size_list(&list, field, size, cast_options)
 }
 
 /// Gets the key field from the entries of a map.  For all other types returns None.

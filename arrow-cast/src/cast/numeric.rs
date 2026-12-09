@@ -9,15 +9,18 @@ use crate::cast::*;
 /// Convert Array into a PrimitiveArray of type, and apply numeric cast
 pub(crate) fn cast_numeric_arrays<FROM, TO>(
     from: &dyn Array,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError>
 where
     FROM: ArrowPrimitiveType,
     TO: ArrowPrimitiveType,
-    FROM::Native: NumCast + NumericNative,
+    FROM::Native: NumCast + NumericNative + AsPrimitive<TO::Native>,
     TO::Native: NumCast + NumericNative,
 {
     let from = from.as_primitive::<FROM>();
+    if let Some(conversion) = &cast_options.conversion {
+        return conversion_numeric_cast::<FROM, TO>(from, conversion);
+    }
     let array: PrimitiveArray<TO> = if const {
         is_infallible_numeric_cast(
             <FROM::Native as NumericNative>::KIND,
@@ -38,6 +41,120 @@ where
         })?
     };
     Ok(Arc::new(array))
+}
+
+/// Cast `from` to `R` as the Arrow C++ numeric cast kernels do under
+/// `conversion`: values convert as C++ `static_cast` converts them (half
+/// floats through `f32`), and unless permitted, a valid integer that does
+/// not fit an integer target, a float that does not convert to an integer
+/// exactly, or an integer beyond the exactly representable range of a float
+/// target is refused. A null slot's value is never checked.
+///
+/// A float outside the range of an integer target converts saturating, where
+/// C++ `static_cast` is undefined.
+fn conversion_numeric_cast<T, R>(
+    from: &PrimitiveArray<T>,
+    conversion: &ConversionOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    T: ArrowPrimitiveType,
+    R: ArrowPrimitiveType,
+    T::Native: NumCast + AsPrimitive<R::Native>,
+    R::Native: NumCast,
+{
+    type Check<T, R> = Option<Box<dyn Fn(T, R) -> Result<(), ArrowError>>>;
+    let check: Check<T::Native, R::Native> =
+        match (T::DATA_TYPE.is_integer(), R::DATA_TYPE.is_integer()) {
+            (true, true) if !conversion.allow_int_overflow => {
+                Some(Box::new(|value: T::Native, _| {
+                    match num_cast::<T::Native, R::Native>(value) {
+                        Some(_) => Ok(()),
+                        None => Err(ArrowError::CastError(format!(
+                            "Integer value {value:?} not in range: {} to {}",
+                            integer_bound::<R>(false),
+                            integer_bound::<R>(true),
+                        ))),
+                    }
+                }))
+            }
+            (false, true) if !conversion.allow_float_truncate => {
+                // `as_` saturates, and the saturated maximum of a 64 bit
+                // integer can round back to the out of range float, so the
+                // range is checked before the value.
+                Some(Box::new(|value: T::Native, out: R::Native| {
+                    if num_cast::<T::Native, R::Native>(value).is_some()
+                        && value.to_f64() == out.to_f64()
+                    {
+                        Ok(())
+                    } else {
+                        Err(ArrowError::CastError(format!(
+                            "Float value {value:?} was truncated converting to {}",
+                            R::DATA_TYPE
+                        )))
+                    }
+                }))
+            }
+            (true, false) if !conversion.allow_float_truncate => {
+                integer_to_float_bound(&T::DATA_TYPE, &R::DATA_TYPE).map(|limit| {
+                    let lower = if T::DATA_TYPE.is_signed_integer() {
+                        -limit
+                    } else {
+                        0
+                    };
+                    Box::new(move |value: T::Native, _| {
+                        let value = value.to_i128().expect("an integer widens to i128");
+                        if (lower..=limit).contains(&value) {
+                            Ok(())
+                        } else {
+                            Err(ArrowError::CastError(format!(
+                                "Integer value {value} not in range: {lower} to {limit}"
+                            )))
+                        }
+                    })
+                        as Box<dyn Fn(T::Native, R::Native) -> Result<(), ArrowError>>
+                })
+            }
+            _ => None,
+        };
+    let Some(check) = check else {
+        return Ok(Arc::new(from.unary::<_, R>(|value| value.as_())));
+    };
+    Ok(Arc::new(from.try_unary::<_, R, _>(|value| {
+        let out = value.as_();
+        check(value, out).map(|()| out)
+    })?))
+}
+
+/// The bound `limit` of Arrow C++ `CheckForIntegerToFloatingTruncation`: a
+/// cast of integer type `from` to float type `to` is exact for values in
+/// `-limit..=limit`, or `None` when every value of `from` is exact.
+fn integer_to_float_bound(from: &DataType, to: &DataType) -> Option<i128> {
+    use DataType::*;
+    match (from, to) {
+        (Int8 | Int16 | UInt8 | UInt16, _) | (Int32 | UInt32, Float64) => None,
+        (Int32 | UInt32, _) | (Int64 | UInt64, Float32) => Some(1 << 24),
+        _ => Some(1 << 53),
+    }
+}
+
+/// The smallest or largest value of integer type `R`.
+fn integer_bound<R: ArrowPrimitiveType>(max: bool) -> i128 {
+    use DataType::*;
+    match (R::DATA_TYPE, max) {
+        (Int8, false) => i8::MIN.into(),
+        (Int8, true) => i8::MAX.into(),
+        (Int16, false) => i16::MIN.into(),
+        (Int16, true) => i16::MAX.into(),
+        (Int32, false) => i32::MIN.into(),
+        (Int32, true) => i32::MAX.into(),
+        (Int64, false) => i64::MIN.into(),
+        (Int64, true) => i64::MAX.into(),
+        (UInt8, true) => u8::MAX.into(),
+        (UInt16, true) => u16::MAX.into(),
+        (UInt32, true) => u32::MAX.into(),
+        (UInt64, true) => u64::MAX.into(),
+        _ => 0,
+    }
 }
 
 /// Properties of a numeric native type that decide whether [`num_cast`] to

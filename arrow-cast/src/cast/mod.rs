@@ -626,14 +626,586 @@ pub fn cast_with_options(
     to_type: &DataType,
     cast_options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError> {
+    cast_with_context(
+        array,
+        to_type,
+        &CastContext {
+            options: cast_options,
+            conversion: None,
+        },
+    )
+}
+
+/// The value conversion policy of the Apache Arrow C++ cast operation
+/// (`arrow::compute::CastOptions` in Apache Arrow 24.0.0), selected by
+/// [`cast_with_conversion_options`].
+///
+/// Each flag permits one class of lossy conversion that the C++ operation
+/// otherwise refuses. Unlike [`CastOptions::safe`], which chooses whether a
+/// failed conversion becomes `NULL` or an error, a refused conversion is
+/// always an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConversionOptions {
+    /// Permit an integer that does not fit the target integer type to wrap.
+    pub allow_int_overflow: bool,
+    /// Permit a temporal value to lose precision when converted to a coarser unit.
+    pub allow_time_truncate: bool,
+    /// Permit a temporal value to overflow when converted to a finer unit.
+    pub allow_time_overflow: bool,
+    /// Permit a decimal value to lose digits when rescaled or converted.
+    pub allow_decimal_truncate: bool,
+    /// Permit a floating point value to be truncated to an integer, and an
+    /// integer to lose precision when converted to a floating point type.
+    pub allow_float_truncate: bool,
+    /// Arrow C++ `allow_invalid_utf8`, which lets binary values that are not
+    /// valid UTF-8 become strings that fail full validation. A Rust string
+    /// array must hold valid UTF-8, which `StringArray::value` relies on
+    /// without checking, so such a value is refused whatever this flag is,
+    /// unlike Arrow C++.
+    pub allow_invalid_utf8: bool,
+}
+
+impl ConversionOptions {
+    /// Refuse every lossy conversion: Arrow C++ `CastOptions::Safe()`.
+    pub const SAFE: Self = Self {
+        allow_int_overflow: false,
+        allow_time_truncate: false,
+        allow_time_overflow: false,
+        allow_decimal_truncate: false,
+        allow_float_truncate: false,
+        allow_invalid_utf8: false,
+    };
+
+    /// Permit every lossy conversion: Arrow C++ `CastOptions::Unsafe()`.
+    pub const UNSAFE: Self = Self {
+        allow_int_overflow: true,
+        allow_time_truncate: true,
+        allow_time_overflow: true,
+        allow_decimal_truncate: true,
+        allow_float_truncate: true,
+        allow_invalid_utf8: true,
+    };
+}
+
+/// Cast `array` to `to_type` with the semantics of the Apache Arrow C++ 24.0.0
+/// cast operation under `options`.
+///
+/// This shares the dispatcher and kernels of [`cast_with_options`] but
+/// follows the C++ operation wherever the two differ: which conversions are
+/// supported, how values are checked under `options`, the order in which
+/// nested and dictionary values are selected and converted, and how values
+/// are parsed and formatted. Every recursive conversion applies the same
+/// policy.
+///
+/// # Errors
+///
+/// Returns [`ArrowError::NotYetImplemented`] when the C++ operation does not
+/// support the conversion, [`ArrowError::SchemaError`] when the structure of
+/// `to_type` does not fit the array's (C++ `TypeError`), such as a struct
+/// field with no source or a fixed size list of another size, and
+/// [`ArrowError::CastError`] when a value cannot be converted under `options`
+/// or a non-nullable item, entry or field of `to_type` would hold a null.
+pub fn cast_with_conversion_options(
+    array: &dyn Array,
+    to_type: &DataType,
+    options: &ConversionOptions,
+) -> Result<ArrayRef, ArrowError> {
+    let cast_options = CastOptions {
+        safe: false,
+        format_options: FormatOptions::default(),
+    };
+    cast_with_context(
+        array,
+        to_type,
+        &CastContext {
+            options: &cast_options,
+            conversion: Some(*options),
+        },
+    )
+    .map_err(invalid_result)
+}
+
+/// Arrow C++ refuses a nested result that a non-nullable item, entry or field
+/// cannot hold as `Invalid`; the arrow-rs constructors that validate a cast's
+/// result report it as [`ArrowError::InvalidArgumentError`].
+fn invalid_result(error: ArrowError) -> ArrowError {
+    match error {
+        ArrowError::InvalidArgumentError(message) => ArrowError::CastError(message),
+        error => error,
+    }
+}
+
+/// Cast `array`, of the type and extension type of `from`, to the type and
+/// extension type of `to`, as [`cast_with_conversion_options`] does.
+///
+/// An Arrow extension type is the field metadata
+/// [`EXTENSION_TYPE_NAME_KEY`](arrow_schema::extension::EXTENSION_TYPE_NAME_KEY)
+/// and [`EXTENSION_TYPE_METADATA_KEY`](arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY)
+/// over a storage type, so `from` and `to` carry what `DataType` does not. As
+/// in Arrow C++, an extension array converts as its storage, a conversion to
+/// an extension type converts to its storage type and the result is of `to`,
+/// and a conversion from one extension type to another is refused. The items,
+/// entries and fields a nested cast converts are cast by their fields in the
+/// same way. An empty input converts to an empty array whenever Arrow C++
+/// registers the extension cast, even if it registers no cast between the
+/// storage types. The result holds the storage of `to`.
+///
+/// # Errors
+///
+/// Returns [`ArrowError::InvalidArgumentError`] when `from` is not of the
+/// type of `array`, [`ArrowError::SchemaError`] (C++ `TypeError`) when both
+/// fields carry extension types that differ, and otherwise the errors of
+/// [`cast_with_conversion_options`].
+pub fn cast_field_with_conversion_options(
+    array: &dyn Array,
+    from: &Field,
+    to: &Field,
+    options: &ConversionOptions,
+) -> Result<ArrayRef, ArrowError> {
+    if array.data_type() != from.data_type() {
+        return Err(ArrowError::InvalidArgumentError(format!(
+            "an array of {} is not of field type {}",
+            array.data_type(),
+            from.data_type()
+        )));
+    }
+    let cast_options = CastOptions {
+        safe: false,
+        format_options: FormatOptions::default(),
+    };
+    cast_field_with_context(
+        array,
+        from,
+        to,
+        &CastContext {
+            options: &cast_options,
+            conversion: Some(*options),
+        },
+    )
+    .map_err(invalid_result)
+}
+
+/// Casts `array`, of the field `from`, to the field `to`: the dispatcher of
+/// every cast whose source and target fields are known, including the items,
+/// entries and fields a nested cast converts, so an extension type nested in
+/// another type is cast as Arrow C++ casts it.
+///
+/// Under the existing cast semantics this is [`cast_with_context`] to the
+/// type of `to`. Under the Arrow C++ conversion policy an extension type is
+/// cast as [`cast_field_with_conversion_options`] describes, and, as Arrow C++
+/// registers a cast to an extension type from every type and a cast from one
+/// to every type it registers a cast from null to, and runs no kernel on an
+/// empty input, an empty input of such a cast converts to an empty array.
+///
+/// # Errors
+///
+/// [`ArrowError::SchemaError`] (C++ `TypeError`) when both fields carry
+/// extension types that differ, and otherwise the errors of
+/// [`cast_with_context`].
+pub(crate) fn cast_field_with_context(
+    array: &dyn Array,
+    from: &Field,
+    to: &Field,
+    cast_options: &CastContext,
+) -> Result<ArrayRef, ArrowError> {
+    fn extension(field: &Field) -> Option<(&str, Option<&str>)> {
+        field
+            .extension_type_name()
+            .map(|name| (name, field.extension_type_metadata()))
+    }
+    if cast_options.conversion.is_some() {
+        let source = extension(from);
+        let target = extension(to);
+        // Arrow C++ registers a cast from an extension type only to a type it
+        // registers a cast from null to, and to null from null storage.
+        if source.is_some()
+            && target.is_none()
+            && !cpp_registered(&DataType::Null, to.data_type())
+            && !(to.data_type() == &DataType::Null && from.data_type() == &DataType::Null)
+        {
+            return Err(ArrowError::NotYetImplemented(format!(
+                "Unsupported cast from extension type {} over {} to {}",
+                source.map_or("", |(name, _)| name),
+                from.data_type(),
+                to.data_type()
+            )));
+        }
+        if array.is_empty() {
+            if target.is_some()
+                || (source.is_some() && cpp_registered(&DataType::Null, to.data_type()))
+            {
+                return Ok(new_empty_array(to.data_type()));
+            }
+        } else if let (Some(source), Some(target)) = (source, target) {
+            if source == target && from.data_type() == to.data_type() {
+                return Ok(make_array(array.to_data()));
+            }
+            return Err(ArrowError::SchemaError(format!(
+                "Casting from extension type {} over {} to different extension type {} over {} \
+                 not permitted. One can first cast to the storage type, then to the extension type.",
+                source.0,
+                from.data_type(),
+                target.0,
+                to.data_type()
+            )));
+        }
+    }
+    cast_with_context(array, to.data_type(), cast_options)
+}
+
+/// The options of one cast and the conversion policy its entry point
+/// selected, passed unchanged through every recursive cast so a nested
+/// conversion applies the same policy as the outer one.
+pub(crate) struct CastContext<'a> {
+    /// The caller's options.
+    pub(crate) options: &'a CastOptions<'a>,
+    /// The Arrow C++ conversion policy of [`cast_with_conversion_options`],
+    /// or `None` for the existing cast semantics.
+    pub(crate) conversion: Option<ConversionOptions>,
+}
+
+impl<'a> std::ops::Deref for CastContext<'a> {
+    type Target = CastOptions<'a>;
+
+    fn deref(&self) -> &CastOptions<'a> {
+        self.options
+    }
+}
+
+/// Whether Arrow C++ 24.0.0 registers a cast kernel from `from` to `to`.
+///
+/// This is the C++ cast function table, keyed by type id as C++ `CanCast`
+/// is, so type parameters such as a decimal's precision or a list's item do
+/// not take part. A registered kernel can still refuse a value or a type
+/// parameter when it runs.
+pub(crate) fn cpp_registered(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    let integer = from.is_integer();
+    let floating = matches!(from, Float32 | Float64);
+    let decimal = matches!(
+        from,
+        Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..)
+    );
+    let base_binary = matches!(from, Utf8 | LargeUtf8 | Binary | LargeBinary);
+    let view = matches!(from, Utf8View | BinaryView);
+    let dictionary = matches!(from, Dictionary(..));
+    let null = matches!(from, Null);
+    let temporal_to_string = matches!(
+        from,
+        Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(..) | Duration(_)
+    );
+    match to {
+        Null => dictionary,
+        Boolean => {
+            null || dictionary
+                || matches!(from, Boolean)
+                || integer
+                || floating
+                || base_binary
+                || view
+        }
+        Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => {
+            null || dictionary
+                || matches!(from, Boolean | Float16)
+                || integer
+                || floating
+                || decimal
+                || base_binary
+                || view
+                || (matches!(to, Int32) && matches!(from, Date32 | Time32(_)))
+                || (matches!(to, Int64)
+                    && matches!(from, Date64 | Time64(_) | Timestamp(..) | Duration(_)))
+        }
+        Float16 => null || dictionary || integer || floating || base_binary,
+        Float32 | Float64 => {
+            null || dictionary
+                || matches!(from, Boolean | Float16)
+                || integer
+                || floating
+                || decimal
+                || base_binary
+                || view
+        }
+        Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..) => {
+            null || dictionary || integer || floating || decimal || base_binary || view
+        }
+        Utf8 | LargeUtf8 | Utf8View => {
+            (dictionary && !matches!(to, Utf8View))
+                || null
+                || matches!(from, Boolean | Float16 | FixedSizeBinary(_))
+                || integer
+                || floating
+                || decimal
+                || base_binary
+                || view
+                || temporal_to_string
+        }
+        Binary | LargeBinary | BinaryView | FixedSizeBinary(_) => {
+            (dictionary && !matches!(to, BinaryView))
+                || null
+                || base_binary
+                || view
+                || matches!(from, FixedSizeBinary(_))
+        }
+        Date32 | Date64 => {
+            null || dictionary
+                || matches!(from, Utf8 | LargeUtf8 | Date32 | Date64 | Timestamp(..))
+                || (matches!(to, Date32) && matches!(from, Int32))
+                || (matches!(to, Date64) && matches!(from, Int64))
+        }
+        Time32(_) | Time64(_) => {
+            null || dictionary
+                || matches!(from, Time32(_) | Time64(_) | Timestamp(..))
+                || (matches!(to, Time32(_)) && matches!(from, Int32))
+                || (matches!(to, Time64(_)) && matches!(from, Int64))
+        }
+        Timestamp(..) => {
+            null || dictionary
+                || matches!(
+                    from,
+                    Int64 | Utf8 | LargeUtf8 | Date32 | Date64 | Timestamp(..)
+                )
+        }
+        Duration(_) => null || dictionary || matches!(from, Int64 | Duration(_)),
+        Interval(IntervalUnit::MonthDayNano) => null || dictionary,
+        List(_) | LargeList(_) | FixedSizeList(..) => {
+            null || matches!(
+                from,
+                List(_)
+                    | LargeList(_)
+                    | ListView(_)
+                    | LargeListView(_)
+                    | FixedSizeList(..)
+                    | Map(..)
+            )
+        }
+        Map(..) => null || matches!(from, Map(..)),
+        Struct(_) => null || matches!(from, Struct(_)),
+        Dictionary(..) => null || dictionary || base_binary,
+        _ => false,
+    }
+}
+
+/// Refuses a large binary or large string array whose last offset, counted
+/// from the start of its data, exceeds what a binary, string or view target
+/// addresses, as Arrow C++ does before it converts any value, null or not.
+///
+/// # Errors
+///
+/// [`ArrowError::CastError`] (C++ `Invalid`) for a binary or string target
+/// and [`ArrowError::OffsetOverflowError`] (C++ `CapacityError`) for a view
+/// target.
+fn conversion_byte_capacity(array: &dyn Array, to_type: &DataType) -> Result<(), ArrowError> {
+    use DataType::*;
+    let end = match array.data_type() {
+        LargeBinary => array.as_binary::<i64>().offsets().last().as_usize(),
+        LargeUtf8 => array.as_string::<i64>().offsets().last().as_usize(),
+        _ => return Ok(()),
+    };
+    if i32::try_from(end).is_ok() {
+        return Ok(());
+    }
+    match to_type {
+        Binary | Utf8 => Err(ArrowError::CastError(format!(
+            "Failed casting from {} to {to_type}: input array too large",
+            array.data_type()
+        ))),
+        BinaryView | Utf8View => Err(ArrowError::OffsetOverflowError(end)),
+        _ => Ok(()),
+    }
+}
+
+/// Whether Arrow C++ `DataType::Equals` holds between `from` and `to`. It
+/// ignores the names and metadata of the items of lists, list views and
+/// maps, but not their nullability, and compares the names of struct and
+/// union fields. A field's extension type is part of its C++ type.
+fn cpp_equal(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    fn extension(field: &Field) -> (Option<&str>, Option<&str>) {
+        (field.extension_type_name(), field.extension_type_metadata())
+    }
+    fn typed(a: &Field, b: &Field) -> bool {
+        extension(a) == extension(b) && cpp_equal(a.data_type(), b.data_type())
+    }
+    fn item(a: &Field, b: &Field) -> bool {
+        a.is_nullable() == b.is_nullable() && typed(a, b)
+    }
+    fn field(a: &Field, b: &Field) -> bool {
+        a.name() == b.name() && item(a, b)
+    }
+    match (from, to) {
+        (List(a), List(b))
+        | (LargeList(a), LargeList(b))
+        | (ListView(a), ListView(b))
+        | (LargeListView(a), LargeListView(b)) => item(a, b),
+        (FixedSizeList(a, n), FixedSizeList(b, m)) => n == m && item(a, b),
+        (Map(a, a_sorted), Map(b, b_sorted)) => match (a.data_type(), b.data_type()) {
+            (Struct(a), Struct(b)) if a.len() == 2 && b.len() == 2 => {
+                a_sorted == b_sorted && typed(&a[0], &b[0]) && typed(&a[1], &b[1])
+            }
+            _ => from == to,
+        },
+        (Struct(a), Struct(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| field(a, b))
+        }
+        (Union(a, a_mode), Union(b, b_mode)) => {
+            a_mode == b_mode
+                && a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((a_id, a), (b_id, b))| a_id == b_id && field(a, b))
+        }
+        (Dictionary(a_key, a), Dictionary(b_key, b)) => a_key == b_key && cpp_equal(a, b),
+        (RunEndEncoded(a_ends, a), RunEndEncoded(b_ends, b)) => {
+            a_ends.data_type() == b_ends.data_type() && typed(a, b)
+        }
+        _ => from == to,
+    }
+}
+
+/// `data` as an array of `to`, a type [`cpp_equal`] to its own: the same
+/// buffers, with the fields of `to` at every level.
+///
+/// # Errors
+///
+/// Any error of validating the relabeled data.
+fn relabel(data: ArrayData, to: &DataType) -> Result<ArrayData, ArrowError> {
+    use DataType::*;
+    let children: Vec<&DataType> = match to {
+        List(item)
+        | LargeList(item)
+        | ListView(item)
+        | LargeListView(item)
+        | FixedSizeList(item, _)
+        | Map(item, _) => vec![item.data_type()],
+        Struct(fields) => fields.iter().map(|field| field.data_type()).collect(),
+        Union(fields, _) => fields.iter().map(|(_, field)| field.data_type()).collect(),
+        RunEndEncoded(ends, values) => vec![ends.data_type(), values.data_type()],
+        Dictionary(_, values) => vec![values],
+        _ => vec![],
+    };
+    let child_data = data
+        .child_data()
+        .iter()
+        .zip(children)
+        .map(|(child, to)| relabel(child.clone(), to))
+        .collect::<Result<Vec<_>, _>>()?;
+    data.into_builder()
+        .data_type(to.clone())
+        .child_data(child_data)
+        .build()
+}
+
+/// The cast dispatcher behind [`cast_with_options`] and
+/// [`cast_with_conversion_options`].
+pub(crate) fn cast_with_context(
+    array: &dyn Array,
+    to_type: &DataType,
+    cast_options: &CastContext,
+) -> Result<ArrayRef, ArrowError> {
     use DataType::*;
     let from_type = array.data_type();
     // clone array if types are the same
     if from_type == to_type {
         return Ok(make_array(array.to_data()));
     }
+    if cast_options.conversion.is_some() {
+        // Arrow C++ returns an input whose type equals the target as a view
+        // of the target type, without a kernel.
+        if cpp_equal(from_type, to_type) {
+            return Ok(make_array(relabel(array.to_data(), to_type)?));
+        }
+        if !cpp_registered(from_type, to_type) {
+            return Err(ArrowError::NotYetImplemented(format!(
+                "Unsupported cast from {from_type} to {to_type}"
+            )));
+        }
+        // Arrow C++ does not run a registered kernel on an empty input, so
+        // none of its checks refuse one.
+        if array.is_empty() {
+            return Ok(new_empty_array(to_type));
+        }
+        conversion_byte_capacity(array, to_type)?;
+    }
+    if let Some(conversion) = &cast_options.conversion
+        && let Some(result) = conversion_temporal(array, to_type, conversion)
+            .or_else(|| conversion_format(array, to_type))
+    {
+        return result;
+    }
     match (from_type, to_type) {
         (Null, _) => Ok(new_null_array(to_type, array.len())),
+        (
+            Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView,
+            Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float16
+            | Float32 | Float64,
+        ) if cast_options.conversion.is_some() => conversion_parse(array, to_type),
+        (
+            Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView,
+            FixedSizeBinary(width),
+        ) if cast_options.conversion.is_some() => conversion_to_fixed_size_binary(array, *width),
+        (
+            List(_) | LargeList(_) | ListView(_) | LargeListView(_) | Map(..),
+            List(_) | LargeList(_),
+        )
+        | (Map(..), Map(..))
+            if cast_options.conversion.is_some() =>
+        {
+            conversion_list(array, to_type, cast_options)
+        }
+        (List(_) | LargeList(_) | ListView(_) | LargeListView(_), FixedSizeList(field, size))
+            if cast_options.conversion.is_some() =>
+        {
+            conversion_list_to_fixed_size_list(array, field, *size, cast_options)
+        }
+        (Utf8 | LargeUtf8 | Binary | LargeBinary, Dictionary(..))
+            if cast_options.conversion.is_some() =>
+        {
+            // Arrow C++ encodes the bytes as a dictionary of 32-bit indices,
+            // then casts its indices and its values.
+            let encoded = match from_type {
+                Utf8 => pack_byte_to_dictionary::<Int32Type, Utf8Type>(array, cast_options),
+                LargeUtf8 => {
+                    pack_byte_to_dictionary::<Int32Type, LargeUtf8Type>(array, cast_options)
+                }
+                Binary => pack_byte_to_dictionary::<Int32Type, BinaryType>(array, cast_options),
+                _ => pack_byte_to_dictionary::<Int32Type, LargeBinaryType>(array, cast_options),
+            }?;
+            dictionary_cast::<Int32Type>(&encoded, to_type, cast_options)
+        }
+        (Map(..), FixedSizeList(field, size)) if cast_options.conversion.is_some() => {
+            conversion_map_to_fixed_size_list(array.as_map(), field, *size, cast_options)
+        }
+        (Utf8 | LargeUtf8, Timestamp(..)) if cast_options.conversion.is_some() => {
+            conversion_parse_timestamp(array, to_type)
+        }
+        (Utf8 | LargeUtf8, Date32 | Date64) if cast_options.conversion.is_some() => {
+            conversion_parse_date(array, to_type)
+        }
+        (
+            Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView,
+            Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..),
+        ) if cast_options.conversion.is_some() => {
+            let conversion = cast_options
+                .conversion
+                .as_ref()
+                .expect("guarded by the arm");
+            match to_type {
+                Decimal32(p, s) => {
+                    conversion_parse_decimal::<Decimal32Type>(array, *p, *s, conversion)
+                }
+                Decimal64(p, s) => {
+                    conversion_parse_decimal::<Decimal64Type>(array, *p, *s, conversion)
+                }
+                Decimal128(p, s) => {
+                    conversion_parse_decimal::<Decimal128Type>(array, *p, *s, conversion)
+                }
+                Decimal256(p, s) => {
+                    conversion_parse_decimal::<Decimal256Type>(array, *p, *s, conversion)
+                }
+                _ => unreachable!("guarded by the arm"),
+            }
+        }
         (RunEndEncoded(index_type, _), _) => match index_type.data_type() {
             Int16 => run_end_encoded_cast::<Int16Type>(array, to_type, cast_options),
             Int32 => run_end_encoded_cast::<Int32Type>(array, to_type, cast_options),
@@ -665,7 +1237,7 @@ pub fn cast_with_options(
                 ))),
             }
         }
-        (Union(_, _), _) => union_extract_by_type(
+        (Union(_, _), _) => union_extract_with_context(
             array.as_any().downcast_ref::<UnionArray>().unwrap(),
             to_type,
             cast_options,
@@ -704,12 +1276,21 @@ pub fn cast_with_options(
         (LargeList(_), LargeList(to)) => cast_list_values::<i64>(array, to, cast_options),
         (FixedSizeList(_, size_from), FixedSizeList(list_to, size_to)) => {
             if size_from != size_to {
+                if cast_options.conversion.is_some() {
+                    // Arrow C++ refuses the size as a type error.
+                    return Err(ArrowError::SchemaError(format!(
+                        "Size of FixedSizeList is not the same: {from_type} to {to_type}"
+                    )));
+                }
                 return Err(ArrowError::InvalidArgumentError(
                     "cannot cast fixed-size-list to fixed-size-list with different size".into(),
                 ));
             }
             let array = array.as_fixed_size_list();
-            let values = cast_with_options(array.values(), list_to.data_type(), cast_options)?;
+            let FixedSizeList(list_from, _) = from_type else {
+                unreachable!("a fixed size list array has a fixed size list type")
+            };
+            let values = cast_field_with_context(array.values(), list_from, list_to, cast_options)?;
             let nulls = array.nulls().cloned();
             let len = array.len();
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
@@ -805,13 +1386,19 @@ pub fn cast_with_options(
         (_, ListView(to)) => cast_values_to_list_view::<i32>(array, to, cast_options),
         (_, LargeListView(to)) => cast_values_to_list_view::<i64>(array, to, cast_options),
         (_, FixedSizeList(to, size)) if *size == 1 => {
-            let values = cast_with_options(array, to.data_type(), cast_options)?;
+            let values = cast_with_context(array, to.data_type(), cast_options)?;
             let list = FixedSizeListArray::try_new(to.clone(), 1, values, None)?;
             Ok(Arc::new(list))
         }
         // Map
         (Map(_, ordered1), Map(_, ordered2)) if ordered1 == ordered2 => {
             cast_map_values(array.as_map(), to_type, cast_options, ordered1.to_owned())
+        }
+        (
+            Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..),
+            Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..),
+        ) if cast_options.conversion.is_some() => {
+            conversion_decimal_to_decimal(array, to_type, cast_options)
         }
         // Decimal to decimal, same width
         (Decimal32(p1, s1), Decimal32(p2, s2)) => {
@@ -1384,14 +1971,42 @@ pub fn cast_with_options(
                 "Casting from {from_type} to {to_type} not supported",
             ))),
         },
-        (FixedSizeBinary(size), _) => match to_type {
-            Binary => cast_fixed_size_binary_to_binary::<i32>(array, *size),
-            LargeBinary => cast_fixed_size_binary_to_binary::<i64>(array, *size),
-            BinaryView => cast_fixed_size_binary_to_binary_view(array, *size),
-            _ => Err(ArrowError::InvalidArgumentError(format!(
-                "Casting from {from_type} to {to_type} not supported",
-            ))),
-        },
+        (FixedSizeBinary(_), Utf8 | LargeUtf8 | Utf8View) if cast_options.conversion.is_some() => {
+            // Arrow C++ validates the bytes as UTF-8, as a binary to string
+            // cast does, and before it checks the capacity of a view.
+            if to_type == &Utf8View {
+                let fixed = array.as_fixed_size_binary();
+                if let Err(capacity) = conversion_fixed_size_binary_capacity(fixed, &BinaryView) {
+                    if cast_options
+                        .conversion
+                        .is_some_and(|conversion| !conversion.allow_invalid_utf8)
+                    {
+                        refuse_invalid_utf8(fixed.iter())?;
+                    }
+                    return Err(capacity);
+                }
+            }
+            let binary = match to_type {
+                Utf8 => Binary,
+                LargeUtf8 => LargeBinary,
+                _ => BinaryView,
+            };
+            let binary = cast_with_context(array, &binary, cast_options)?;
+            cast_with_context(binary.as_ref(), to_type, cast_options)
+        }
+        (FixedSizeBinary(size), _) => {
+            if cast_options.conversion.is_some() {
+                conversion_fixed_size_binary_capacity(array.as_fixed_size_binary(), to_type)?;
+            }
+            match to_type {
+                Binary => cast_fixed_size_binary_to_binary::<i32>(array, *size),
+                LargeBinary => cast_fixed_size_binary_to_binary::<i64>(array, *size),
+                BinaryView => cast_fixed_size_binary_to_binary_view(array, *size),
+                _ => Err(ArrowError::InvalidArgumentError(format!(
+                    "Casting from {from_type} to {to_type} not supported",
+                ))),
+            }
+        }
         (BinaryView, Binary) => cast_view_to_byte::<BinaryViewType, GenericBinaryType<i32>>(array),
         (BinaryView, LargeBinary) => {
             cast_view_to_byte::<BinaryViewType, GenericBinaryType<i64>>(array)
@@ -1564,8 +2179,8 @@ pub fn cast_with_options(
 
         // temporal casts
         (Int32, Date32) => cast_reinterpret_arrays::<Int32Type, Date32Type>(array),
-        (Int32, Date64) => cast_with_options(
-            &cast_with_options(array, &Date32, cast_options)?,
+        (Int32, Date64) => cast_with_context(
+            &cast_with_context(array, &Date32, cast_options)?,
             &Date64,
             cast_options,
         ),
@@ -1577,8 +2192,8 @@ pub fn cast_with_options(
         }
         // No support for microsecond/nanosecond with i32
         (Date32, Int32) => cast_reinterpret_arrays::<Date32Type, Int32Type>(array),
-        (Date32, Int64) => cast_with_options(
-            &cast_with_options(array, &Int32, cast_options)?,
+        (Date32, Int64) => cast_with_context(
+            &cast_with_context(array, &Int32, cast_options)?,
             &Int64,
             cast_options,
         ),
@@ -1588,19 +2203,19 @@ pub fn cast_with_options(
         (Time32(TimeUnit::Millisecond), Int32) => {
             cast_reinterpret_arrays::<Time32MillisecondType, Int32Type>(array)
         }
-        (Time32(TimeUnit::Second), Int64) => cast_with_options(
-            &cast_with_options(array, &Int32, cast_options)?,
+        (Time32(TimeUnit::Second), Int64) => cast_with_context(
+            &cast_with_context(array, &Int32, cast_options)?,
             &Int64,
             cast_options,
         ),
-        (Time32(TimeUnit::Millisecond), Int64) => cast_with_options(
-            &cast_with_options(array, &Int32, cast_options)?,
+        (Time32(TimeUnit::Millisecond), Int64) => cast_with_context(
+            &cast_with_context(array, &Int32, cast_options)?,
             &Int64,
             cast_options,
         ),
         (Int64, Date64) => cast_reinterpret_arrays::<Int64Type, Date64Type>(array),
-        (Int64, Date32) => cast_with_options(
-            &cast_with_options(array, &Int32, cast_options)?,
+        (Int64, Date32) => cast_with_context(
+            &cast_with_context(array, &Int32, cast_options)?,
             &Date32,
             cast_options,
         ),
@@ -1613,8 +2228,8 @@ pub fn cast_with_options(
         }
 
         (Date64, Int64) => cast_reinterpret_arrays::<Date64Type, Int64Type>(array),
-        (Date64, Int32) => cast_with_options(
-            &cast_with_options(array, &Int64, cast_options)?,
+        (Date64, Int32) => cast_with_context(
+            &cast_with_context(array, &Int64, cast_options)?,
             &Int32,
             cast_options,
         ),
@@ -1734,23 +2349,23 @@ pub fn cast_with_options(
         // Timestamp to integer/floating/decimals
         (Timestamp(TimeUnit::Second, _), _) if to_type.is_numeric() => {
             let array = cast_reinterpret_arrays::<TimestampSecondType, Int64Type>(array)?;
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Timestamp(TimeUnit::Millisecond, _), _) if to_type.is_numeric() => {
             let array = cast_reinterpret_arrays::<TimestampMillisecondType, Int64Type>(array)?;
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Timestamp(TimeUnit::Microsecond, _), _) if to_type.is_numeric() => {
             let array = cast_reinterpret_arrays::<TimestampMicrosecondType, Int64Type>(array)?;
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Timestamp(TimeUnit::Nanosecond, _), _) if to_type.is_numeric() => {
             let array = cast_reinterpret_arrays::<TimestampNanosecondType, Int64Type>(array)?;
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
 
         (_, Timestamp(unit, tz)) if from_type.is_numeric() => {
-            let array = cast_with_options(array, &Int64, cast_options)?;
+            let array = cast_with_context(array, &Int64, cast_options)?;
             Ok(make_timestamp_array(
                 array.as_primitive(),
                 *unit,
@@ -1759,7 +2374,7 @@ pub fn cast_with_options(
         }
 
         (Timestamp(from_unit, from_tz), Timestamp(to_unit, to_tz)) => {
-            let array = cast_with_options(array, &Int64, cast_options)?;
+            let array = cast_with_context(array, &Int64, cast_options)?;
             let time_array = array.as_primitive::<Int64Type>();
             let from_size = time_unit_multiple(from_unit);
             let to_size = time_unit_multiple(to_unit);
@@ -1868,14 +2483,14 @@ pub fn cast_with_options(
                 .as_primitive::<Date64Type>()
                 .unary::<_, TimestampSecondType>(|x| x / MILLISECONDS);
 
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Date64, Timestamp(TimeUnit::Millisecond, _)) => {
             let array = array
                 .as_primitive::<Date64Type>()
                 .reinterpret_cast::<TimestampMillisecondType>();
 
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
 
         (Date64, Timestamp(TimeUnit::Microsecond, _)) => {
@@ -1883,28 +2498,28 @@ pub fn cast_with_options(
                 .as_primitive::<Date64Type>()
                 .reinterpret_cast::<TimestampMillisecondType>();
 
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Date64, Timestamp(TimeUnit::Nanosecond, _)) => {
             let array = array
                 .as_primitive::<Date64Type>()
                 .reinterpret_cast::<TimestampMillisecondType>();
 
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Date32, Timestamp(TimeUnit::Second, _)) => {
             let array = array
                 .as_primitive::<Date32Type>()
                 .unary::<_, TimestampSecondType>(|x| (x as i64) * SECONDS_IN_DAY);
 
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Date32, Timestamp(TimeUnit::Millisecond, _)) => {
             let array = array
                 .as_primitive::<Date32Type>()
                 .unary::<_, TimestampMillisecondType>(|x| (x as i64) * MILLISECONDS_IN_DAY);
 
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Date32, Timestamp(TimeUnit::Microsecond, _)) => {
             let date_array = array.as_primitive::<Date32Type>();
@@ -1917,7 +2532,7 @@ pub fn cast_with_options(
                     (x as i64).mul_checked(MICROSECONDS_IN_DAY)
                 })?
             };
-            cast_with_options(&converted, to_type, cast_options)
+            cast_with_context(&converted, to_type, cast_options)
         }
         (Date32, Timestamp(TimeUnit::Nanosecond, _)) => {
             let date_array = array.as_primitive::<Date32Type>();
@@ -1930,32 +2545,32 @@ pub fn cast_with_options(
                     (x as i64).mul_checked(NANOSECONDS_IN_DAY)
                 })?
             };
-            cast_with_options(&converted, to_type, cast_options)
+            cast_with_context(&converted, to_type, cast_options)
         }
 
         (_, Duration(unit)) if from_type.is_numeric() => {
-            let array = cast_with_options(array, &Int64, cast_options)?;
+            let array = cast_with_context(array, &Int64, cast_options)?;
             Ok(make_duration_array(array.as_primitive(), *unit))
         }
         (Duration(TimeUnit::Second), _) if to_type.is_numeric() => {
             let array = cast_reinterpret_arrays::<DurationSecondType, Int64Type>(array)?;
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Duration(TimeUnit::Millisecond), _) if to_type.is_numeric() => {
             let array = cast_reinterpret_arrays::<DurationMillisecondType, Int64Type>(array)?;
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Duration(TimeUnit::Microsecond), _) if to_type.is_numeric() => {
             let array = cast_reinterpret_arrays::<DurationMicrosecondType, Int64Type>(array)?;
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
         (Duration(TimeUnit::Nanosecond), _) if to_type.is_numeric() => {
             let array = cast_reinterpret_arrays::<DurationNanosecondType, Int64Type>(array)?;
-            cast_with_options(&array, to_type, cast_options)
+            cast_with_context(&array, to_type, cast_options)
         }
 
         (Duration(from_unit), Duration(to_unit)) => {
-            let array = cast_with_options(array, &Int64, cast_options)?;
+            let array = cast_with_context(array, &Int64, cast_options)?;
             let time_array = array.as_primitive::<Int64Type>();
             let from_size = time_unit_multiple(from_unit);
             let to_size = time_unit_multiple(to_unit);
@@ -2058,4 +2673,590 @@ where
     };
 
     Ok(Arc::new(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use DataType::*;
+    use arrow_buffer::{IntervalDayTime, i256};
+    use arrow_schema::extension;
+    use half::f16;
+
+    /// Whether `output` holds the buffers, validity and children of `input`
+    /// itself, as Arrow C++ `CheckCastZeroCopy` asserts.
+    fn reuses_buffers(input: &dyn Array, output: &dyn Array) -> bool {
+        let input = temporal::retype(input, output.data_type().clone()).unwrap();
+        input.to_data().ptr_eq(&output.to_data())
+    }
+
+    /// Whether the byte array `output` holds the validity and value bytes of
+    /// `input`, and its offsets when they have the same width, as Arrow C++
+    /// `AssertBinaryZeroCopy` asserts.
+    fn reuses_bytes(input: &dyn Array, output: &dyn Array) -> bool {
+        let (input, output) = (input.to_data(), output.to_data());
+        let pointers = |data: &ArrayData| {
+            data.buffers()
+                .iter()
+                .map(|b| b.as_ptr())
+                .collect::<Vec<_>>()
+        };
+        let (from, to) = (pointers(&input), pointers(&output));
+        let same_nulls = input.nulls().map(|n| n.buffer().as_ptr())
+            == output.nulls().map(|n| n.buffer().as_ptr());
+        let same_values = match input.data_type() {
+            Utf8View | BinaryView => from == to,
+            _ if input.data_type().primitive_width().is_none()
+                && from.len() == 2
+                && to.len() == 2 =>
+            {
+                from[1] == to[1]
+                    && (input.buffers()[0].len() / (input.len() + 1)
+                        != output.buffers()[0].len() / (output.len() + 1)
+                        || from[0] == to[0])
+            }
+            _ => false,
+        };
+        same_nulls && same_values
+    }
+
+    /// The Arrow C++ zero copy assertions of `SameTypeZeroCopy`,
+    /// `IdentityCasts`, the temporal `ZeroCopy` tests, `BinaryOrStringToBinary`,
+    /// `StringToString` and `NoOutBitmapIfInIsAllValid`, which the PyArrow
+    /// comparison of `arrow-pyarrow-testing` cannot observe, and the
+    /// `TestScalar.IdentityCast` interval types PyArrow cannot construct.
+    #[test]
+    fn conversion_casts_reuse_buffers() {
+        let cast = |array: &ArrayRef, to: &DataType| {
+            cast_with_conversion_options(array, to, &ConversionOptions::SAFE).unwrap()
+        };
+        let int32: ArrayRef = Arc::new(Int32Array::from(vec![Some(0), None, Some(2), Some(3)]));
+        let int64: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), None, Some(2000)]));
+        let identities: Vec<ArrayRef> = vec![
+            Arc::new(NullArray::new(3)),
+            Arc::new(BooleanArray::from(vec![Some(false), Some(true), None])),
+            int32.clone(),
+            int64.clone(),
+            Arc::new(Float64Array::from(vec![Some(1.0), None])),
+            Arc::new(StringArray::from(vec!["foo", "bar"])),
+            Arc::new(BinaryArray::from(vec![b"foo".as_ref(), b"bar"])),
+            Arc::new(StringViewArray::from(vec![
+                "foo",
+                "a string longer than twelve",
+            ])),
+            Arc::new(BinaryViewArray::from(vec![b"foo".as_ref(), b"bar"])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter(vec![b"foo".as_ref(), b"bar"].into_iter())
+                    .unwrap(),
+            ),
+            Arc::new(ListArray::from_iter_primitive::<Int8Type, _, _>(vec![
+                Some(vec![Some(1), Some(2)]),
+                Some(vec![None]),
+                Some(vec![]),
+            ])),
+            Arc::new(Time32MillisecondArray::from(vec![1, 2])),
+            Arc::new(Time64MicrosecondArray::from(vec![1, 2])),
+            Arc::new(Date32Array::from(vec![1, 2])),
+            Arc::new(Date64Array::from(vec![86_400_000, 0])),
+            Arc::new(TimestampSecondArray::from(vec![1, 2])),
+            Arc::new(IntervalYearMonthArray::from(vec![1, 2])),
+            Arc::new(IntervalDayTimeArray::from(vec![IntervalDayTime::new(1, 2)])),
+            Arc::new(DictionaryArray::new(
+                Int8Array::from(vec![Some(0), Some(1), None, Some(0)]),
+                Arc::new(Int8Array::from(vec![1, 2])),
+            )),
+        ];
+        for array in &identities {
+            let output = cast(array, array.data_type());
+            assert!(
+                reuses_buffers(array.as_ref(), output.as_ref()),
+                "{}",
+                array.data_type()
+            );
+        }
+
+        let reinterpretations = [
+            (int64.clone(), Timestamp(TimeUnit::Second, None)),
+            (int64.clone(), Duration(TimeUnit::Second)),
+            (int64.clone(), Time64(TimeUnit::Microsecond)),
+            (int64.clone(), Date64),
+            (int32.clone(), Time32(TimeUnit::Second)),
+            (int32.clone(), Date32),
+        ];
+        for (integers, to) in reinterpretations {
+            let temporal = cast(&integers, &to);
+            assert!(reuses_buffers(integers.as_ref(), temporal.as_ref()), "{to}");
+            let back = cast(&temporal, integers.data_type());
+            assert!(
+                reuses_buffers(temporal.as_ref(), back.as_ref()),
+                "{to} back"
+            );
+        }
+        let utc: ArrayRef =
+            Arc::new(TimestampSecondArray::from(vec![0, 2000]).with_timezone("UTC"));
+        let naive = cast(&utc, &Timestamp(TimeUnit::Second, None));
+        assert!(reuses_buffers(utc.as_ref(), naive.as_ref()));
+
+        let strings: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("Hi"), None, Some("olá mundo")]));
+        let large: ArrayRef = Arc::new(LargeStringArray::from(vec![Some("Hi"), None]));
+        let views: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("Hi"),
+            None,
+            Some("a string longer than twelve"),
+        ]));
+        for (input, to) in [
+            (&strings, Binary),
+            (&strings, LargeBinary),
+            (&strings, LargeUtf8),
+            (&large, LargeBinary),
+            (&large, Binary),
+            (&large, Utf8),
+            (&views, BinaryView),
+        ] {
+            let output = cast(input, &to);
+            assert!(
+                reuses_bytes(input.as_ref(), output.as_ref()),
+                "{} to {to}",
+                input.data_type()
+            );
+        }
+
+        let all_valid: ArrayRef = Arc::new(Int8Array::from(vec![1]));
+        assert!(cast(&all_valid, &Int32).nulls().is_none());
+    }
+
+    /// The Arrow C++ `CheckCastZeroCopy` of an extension array to its storage
+    /// type in `ExtensionTypeToIntDowncast`, which the PyArrow comparison of
+    /// `arrow-pyarrow-testing` cannot observe, and a `from` field that does
+    /// not describe the array.
+    #[test]
+    fn extension_casts_reuse_storage() {
+        let extension = |name: &str, data_type: DataType| {
+            Field::new("", data_type, true).with_metadata(std::collections::HashMap::from([(
+                extension::EXTENSION_TYPE_NAME_KEY.to_string(),
+                name.to_string(),
+            )]))
+        };
+        let smallint = extension("smallint", Int16);
+        let storage: ArrayRef = Arc::new(Int16Array::from(vec![Some(0), None, Some(200)]));
+        let options = ConversionOptions::SAFE;
+        for to in [Field::new("", Int16, true), smallint.clone()] {
+            let output =
+                cast_field_with_conversion_options(&storage, &smallint, &to, &options).unwrap();
+            assert!(reuses_buffers(storage.as_ref(), output.as_ref()), "{to}");
+        }
+        let error = cast_field_with_conversion_options(
+            &storage,
+            &Field::new("", Int8, true),
+            &smallint,
+            &options,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ArrowError::InvalidArgumentError(_)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_conversion_cast_float_to_integer() {
+        let errors = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let fraction: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
+
+        let refused =
+            cast_with_conversion_options(&fraction, &DataType::Int64, &ConversionOptions::SAFE)
+                .unwrap_err();
+        assert!(refused.to_string().contains("was truncated"), "{refused}");
+        let truncated = cast_with_options(&fraction, &DataType::Int64, &errors).unwrap();
+        assert_eq!(truncated.as_primitive::<Int64Type>().values(), &[1]);
+
+        let integral: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(-0.0),
+            Some(3.0),
+            None,
+            Some(-4.0),
+        ]));
+        let exact =
+            cast_with_conversion_options(&integral, &DataType::Int64, &ConversionOptions::SAFE)
+                .unwrap();
+        assert_eq!(
+            exact.as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![Some(0), Some(3), None, Some(-4)])
+        );
+
+        let integers = [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+        ];
+        let floats: [(ArrayRef, ArrayRef); 3] = [
+            (
+                Arc::new(Float16Array::from(vec![f16::from_f32(2.5)])),
+                Arc::new(Float16Array::from(vec![f16::from_f32(2.0)])),
+            ),
+            (
+                Arc::new(Float32Array::from(vec![2.5])),
+                Arc::new(Float32Array::from(vec![2.0])),
+            ),
+            (
+                Arc::new(Float64Array::from(vec![2.5])),
+                Arc::new(Float64Array::from(vec![2.0])),
+            ),
+        ];
+        for (fraction, whole) in &floats {
+            for integer in &integers {
+                let case = format!("{} to {integer}", fraction.data_type());
+                assert!(
+                    cast_with_conversion_options(fraction, integer, &ConversionOptions::SAFE)
+                        .is_err(),
+                    "{case} refuses 2.5"
+                );
+                assert_eq!(
+                    cast_with_conversion_options(whole, integer, &ConversionOptions::SAFE)
+                        .unwrap()
+                        .to_data(),
+                    cast_with_options(whole, integer, &errors)
+                        .unwrap()
+                        .to_data(),
+                    "{case} converts 2.0"
+                );
+            }
+        }
+
+        let bounds: ArrayRef = Arc::new(Float64Array::from(vec![-128.0, 127.0]));
+        let in_range =
+            cast_with_conversion_options(&bounds, &DataType::Int8, &ConversionOptions::SAFE)
+                .unwrap();
+        assert_eq!(in_range.as_primitive::<Int8Type>().values(), &[-128, 127]);
+        let unsigned: ArrayRef = Arc::new(Float64Array::from(vec![0.0, 255.0]));
+        let in_range =
+            cast_with_conversion_options(&unsigned, &DataType::UInt8, &ConversionOptions::SAFE)
+                .unwrap();
+        assert_eq!(in_range.as_primitive::<UInt8Type>().values(), &[0, 255]);
+
+        let invalid: ArrayRef = Arc::new(Float64Array::from(vec![
+            256.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]));
+        for index in 0..invalid.len() {
+            let value = invalid.slice(index, 1);
+            assert!(
+                cast_with_conversion_options(&value, &DataType::UInt8, &ConversionOptions::SAFE)
+                    .is_err(),
+                "{value:?} is out of UInt8 range"
+            );
+        }
+    }
+
+    /// Arrow C++ reads an empty time zone as no time zone.
+    #[test]
+    fn test_conversion_cast_empty_zone_is_no_zone() {
+        let zoned = TimestampSecondArray::from(vec![86_400]).with_timezone("");
+        let text = cast_with_conversion_options(&zoned, &DataType::Utf8, &ConversionOptions::SAFE)
+            .unwrap();
+        assert_eq!(text.as_string::<i32>().value(0), "1970-01-02 00:00:00");
+        let date =
+            cast_with_conversion_options(&zoned, &DataType::Date32, &ConversionOptions::SAFE)
+                .unwrap();
+        assert_eq!(date.as_primitive::<Date32Type>().value(0), 1);
+    }
+
+    /// A rescale by more digits than any width holds, which Arrow C++ leaves
+    /// undefined, refuses or converts without panicking.
+    #[test]
+    fn test_conversion_cast_decimal_extreme_scales() {
+        let unsafe_options = ConversionOptions {
+            allow_decimal_truncate: true,
+            allow_int_overflow: true,
+            ..ConversionOptions::SAFE
+        };
+        let types = |scale: i8| {
+            [
+                DataType::Decimal32(9, scale.min(9)),
+                DataType::Decimal64(18, scale.min(18)),
+                DataType::Decimal128(38, scale.min(38)),
+                DataType::Decimal256(76, scale),
+            ]
+        };
+        let decimals = |data_type: &DataType, values: Vec<Option<i8>>| -> ArrayRef {
+            let array: ArrayRef = match data_type {
+                DataType::Decimal32(..) => Arc::new(
+                    values
+                        .into_iter()
+                        .map(|v| v.map(|v| v as i32))
+                        .collect::<Decimal32Array>(),
+                ),
+                DataType::Decimal64(..) => Arc::new(
+                    values
+                        .into_iter()
+                        .map(|v| v.map(|v| v as i64))
+                        .collect::<Decimal64Array>(),
+                ),
+                DataType::Decimal128(..) => Arc::new(
+                    values
+                        .into_iter()
+                        .map(|v| v.map(|v| v as i128))
+                        .collect::<Decimal128Array>(),
+                ),
+                _ => Arc::new(
+                    values
+                        .into_iter()
+                        .map(|v| v.map(|v| i256::from_i128(v as i128)))
+                        .collect::<Decimal256Array>(),
+                ),
+            };
+            make_array(
+                array
+                    .to_data()
+                    .into_builder()
+                    .data_type(data_type.clone())
+                    .build()
+                    .unwrap(),
+            )
+        };
+        for from in types(-128).into_iter().chain(types(76)) {
+            let values = decimals(&from, vec![Some(0), None]);
+            let one = decimals(&from, vec![Some(1)]);
+            for to in types(-128).into_iter().chain(types(76)).chain([
+                DataType::Int64,
+                DataType::Float64,
+                DataType::Utf8,
+            ]) {
+                for options in [&ConversionOptions::SAFE, &unsafe_options] {
+                    let _ = cast_with_conversion_options(&values, &to, options);
+                    let _ = cast_with_conversion_options(&one, &to, options);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_conversion_cast_decimal_to_integer() {
+        let errors = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let decimal = |values: Vec<Option<i128>>, scale: i8| -> ArrayRef {
+            Arc::new(
+                Decimal128Array::from(values)
+                    .with_precision_and_scale(20, scale)
+                    .unwrap(),
+            )
+        };
+
+        let fraction = decimal(vec![Some(150)], 2);
+        let refused =
+            cast_with_conversion_options(&fraction, &DataType::Int64, &ConversionOptions::SAFE)
+                .unwrap_err();
+        assert!(refused.to_string().contains("data loss"), "{refused}");
+        let truncated = cast_with_options(&fraction, &DataType::Int64, &errors).unwrap();
+        assert_eq!(truncated.as_primitive::<Int64Type>().values(), &[1]);
+
+        let unscaled = decimal(vec![Some(7), None], 0);
+        let exact =
+            cast_with_conversion_options(&unscaled, &DataType::Int8, &ConversionOptions::SAFE)
+                .unwrap();
+        assert_eq!(
+            exact.as_primitive::<Int8Type>(),
+            &Int8Array::from(vec![Some(7), None])
+        );
+        let negative_scale = decimal(vec![Some(3)], -1);
+        let exact = cast_with_conversion_options(
+            &negative_scale,
+            &DataType::UInt16,
+            &ConversionOptions::SAFE,
+        )
+        .unwrap();
+        assert_eq!(exact.as_primitive::<UInt16Type>().values(), &[30]);
+
+        let out_of_range = decimal(vec![Some(25_600)], 2);
+        assert!(
+            cast_with_conversion_options(&out_of_range, &DataType::UInt8, &ConversionOptions::SAFE)
+                .is_err()
+        );
+
+        let decimals: [ArrayRef; 4] = [
+            Arc::new(
+                Decimal32Array::from(vec![250])
+                    .with_precision_and_scale(5, 2)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal64Array::from(vec![250])
+                    .with_precision_and_scale(5, 2)
+                    .unwrap(),
+            ),
+            decimal(vec![Some(250)], 2),
+            Arc::new(
+                Decimal256Array::from(vec![i256::from_i128(250)])
+                    .with_precision_and_scale(5, 2)
+                    .unwrap(),
+            ),
+        ];
+        for fraction in &decimals {
+            for integer in [DataType::Int32, DataType::UInt64] {
+                assert!(
+                    cast_with_conversion_options(fraction, &integer, &ConversionOptions::SAFE)
+                        .is_err(),
+                    "{} to {integer} refuses 2.50",
+                    fraction.data_type()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_conversion_cast_nested_float_to_integer() {
+        let errors = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let strict = |array: &dyn Array, to_type: &DataType| {
+            cast_with_conversion_options(array, to_type, &ConversionOptions::SAFE)
+        };
+        let int_item = Arc::new(Field::new_list_field(DataType::Int64, true));
+
+        let list = ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some(vec![Some(1.5)])]);
+        let to_list = DataType::List(Arc::clone(&int_item));
+        assert!(strict(&list, &to_list).is_err());
+        let truncated = cast_with_options(&list, &to_list, &errors).unwrap();
+        assert_eq!(
+            truncated
+                .as_list::<i32>()
+                .value(0)
+                .as_primitive::<Int64Type>()
+                .values(),
+            &[1]
+        );
+        let large =
+            LargeListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some(vec![Some(1.5)])]);
+        assert!(strict(&large, &DataType::LargeList(Arc::clone(&int_item))).is_err());
+        let fixed = FixedSizeListArray::from_iter_primitive::<Float64Type, _, _>(
+            vec![Some(vec![Some(1.5)])],
+            1,
+        );
+        assert!(strict(&fixed, &DataType::FixedSizeList(Arc::clone(&int_item), 1)).is_err());
+
+        let exact = ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
+            Some(vec![Some(9.0)]),
+            Some(vec![Some(2.0), Some(-0.0)]),
+            None,
+            Some(vec![None]),
+        ])
+        .slice(1, 3);
+        let converted = strict(&exact, &to_list).unwrap();
+        assert_eq!(
+            converted.as_list::<i32>(),
+            &ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(2), Some(0)]),
+                None,
+                Some(vec![None]),
+            ])
+        );
+        // Arrow C++ converts only the values a slice of a list references.
+        let hiding = ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
+            Some(vec![Some(2.5)]),
+            Some(vec![Some(3.0)]),
+        ])
+        .slice(1, 1);
+        assert_eq!(
+            strict(&hiding, &to_list).unwrap().as_list::<i32>(),
+            &ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(3)])])
+        );
+
+        let measured = |x: Vec<Option<f64>>| -> ArrayRef {
+            let names = StringArray::from(vec![Some("a"); x.len()]);
+            Arc::new(StructArray::from(vec![
+                (
+                    Arc::new(Field::new("x", DataType::Float64, true)),
+                    Arc::new(Float64Array::from(x)) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("name", DataType::Utf8, true)),
+                    Arc::new(names) as ArrayRef,
+                ),
+            ]))
+        };
+        let reordered = DataType::Struct(Fields::from(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("x", DataType::Int64, true),
+        ]));
+        assert!(strict(&measured(vec![Some(1.5)]), &reordered).is_err());
+        let converted = strict(&measured(vec![Some(4.0), None]), &reordered).unwrap();
+        let converted = converted.as_struct();
+        assert_eq!(converted.column_names(), ["name", "x"]);
+        assert_eq!(
+            converted.column(1).as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![Some(4), None])
+        );
+
+        let map = |value: f64| -> MapArray {
+            let mut builder = MapBuilder::new(None, StringBuilder::new(), Float64Builder::new());
+            builder.keys().append_value("x");
+            builder.values().append_value(value);
+            builder.append(true).unwrap();
+            builder.finish()
+        };
+        let to_map = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("keys", DataType::Utf8, false),
+                    Field::new("values", DataType::Int64, true),
+                ])),
+                false,
+            )),
+            false,
+        );
+        assert!(strict(&map(1.5), &to_map).is_err());
+        let converted = strict(&map(-0.0), &to_map).unwrap();
+        assert_eq!(
+            converted
+                .as_map()
+                .values()
+                .as_primitive::<Int64Type>()
+                .values(),
+            &[0]
+        );
+
+        let dictionary = |keys: Vec<Option<i8>>, values: Vec<f64>| {
+            DictionaryArray::new(Int8Array::from(keys), Arc::new(Float64Array::from(values)))
+        };
+        let used = dictionary(vec![Some(0), Some(1)], vec![1.5, 2.0]);
+        assert!(strict(&used, &DataType::Int64).is_err());
+        let to_dictionary =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64));
+        assert!(strict(&used, &to_dictionary).is_err());
+        let truncated = cast_with_options(&used, &DataType::Int64, &errors).unwrap();
+        assert_eq!(truncated.as_primitive::<Int64Type>().values(), &[1, 2]);
+        let exact = dictionary(vec![Some(1), None, Some(0)], vec![-0.0, 2.0]);
+        assert_eq!(
+            strict(&exact, &DataType::Int64)
+                .unwrap()
+                .as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![Some(2), None, Some(0)])
+        );
+        // As Arrow C++ does, the keys select the dictionary's values before
+        // they are converted, so an unused fractional value is not refused.
+        let unused = dictionary(vec![Some(1)], vec![1.5, 2.0]);
+        assert_eq!(
+            strict(&unused, &DataType::Int64)
+                .unwrap()
+                .as_primitive::<Int64Type>()
+                .values(),
+            &[2]
+        );
+    }
 }

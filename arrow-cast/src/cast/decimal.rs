@@ -781,7 +781,7 @@ where
 pub(crate) fn cast_decimal_to_integer<D, T>(
     array: &dyn Array,
     scale: i8,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError>
 where
     T: ArrowPrimitiveType,
@@ -790,6 +790,14 @@ where
     <D as ArrowPrimitiveType>::Native: ToPrimitive,
 {
     let array = array.as_primitive::<D>();
+    if let Some(conversion) = &cast_options.conversion {
+        return conversion_decimal_to_integer::<D, T>(
+            array,
+            D::Native::usize_as(10),
+            scale,
+            conversion,
+        );
+    }
 
     // div is always > 0, so div_wrapping(div) can never overflow/panic
     let div: D::Native = D::Native::usize_as(10)
@@ -879,6 +887,447 @@ where
     Ok(Arc::new(value_builder.finish()))
 }
 
+/// A decimal native type whose wrapping arithmetic Arrow C++ uses as the
+/// working width of a decimal to decimal conversion.
+pub(crate) trait WrappingDecimal: ArrowNativeTypeOp {
+    /// The largest power of ten the width holds. Every value of the width
+    /// has fewer digits than ten to one more than this.
+    const MAX_DIGITS: u32;
+    /// The value, sign extended.
+    fn widen(self) -> i256;
+    /// The low bits of `value`.
+    fn wrap(value: i256) -> Self;
+    /// Arrow C++ `FitsInPrecision` against `bound`, ten to the precision:
+    /// the magnitude below the bound, where Decimal32 and Decimal64 refuse
+    /// their minimum and Decimal128 and Decimal256 negate it, wrapping.
+    fn fits(self, bound: Self) -> bool {
+        let magnitude = if self.is_lt(Self::ZERO) {
+            self.neg_wrapping()
+        } else {
+            self
+        };
+        magnitude.is_lt(bound)
+    }
+}
+
+impl WrappingDecimal for i32 {
+    const MAX_DIGITS: u32 = 9;
+    fn widen(self) -> i256 {
+        i256::from_i128(self as i128)
+    }
+    fn wrap(value: i256) -> Self {
+        value.as_i128() as i32
+    }
+    fn fits(self, bound: Self) -> bool {
+        self != i32::MIN && self.abs() < bound
+    }
+}
+
+impl WrappingDecimal for i64 {
+    const MAX_DIGITS: u32 = 18;
+    fn widen(self) -> i256 {
+        i256::from_i128(self as i128)
+    }
+    fn wrap(value: i256) -> Self {
+        value.as_i128() as i64
+    }
+    fn fits(self, bound: Self) -> bool {
+        self != i64::MIN && self.abs() < bound
+    }
+}
+
+impl WrappingDecimal for i128 {
+    const MAX_DIGITS: u32 = 38;
+    fn widen(self) -> i256 {
+        i256::from_i128(self)
+    }
+    fn wrap(value: i256) -> Self {
+        value.as_i128()
+    }
+}
+
+impl WrappingDecimal for i256 {
+    const MAX_DIGITS: u32 = 76;
+    fn widen(self) -> i256 {
+        self
+    }
+    fn wrap(value: i256) -> Self {
+        value
+    }
+}
+
+/// Converts decimals to the decimal type `to_type` as Arrow C++ does.
+///
+/// Arrow C++ computes in a working width chosen by the pair of types: the
+/// target width for Decimal32 and Decimal256 targets, the wider of the two
+/// otherwise. An input wider than the working width keeps its low bits, and
+/// the result keeps the low bits of the working value. Without
+/// `allow_decimal_truncate` a value that loses digits when rescaled or does
+/// not fit the target precision is refused; with it the value is rescaled
+/// with wrapping multiplication or truncating division.
+///
+/// # Errors
+///
+/// Returns [`ArrowError::CastError`] for the first value refused.
+pub(crate) fn conversion_decimal_to_decimal(
+    array: &dyn Array,
+    to_type: &DataType,
+    cast_options: &CastContext,
+) -> Result<ArrayRef, ArrowError> {
+    use DataType::*;
+    let conversion = cast_options
+        .conversion
+        .as_ref()
+        .expect("the dispatcher routes only conversion casts here");
+    match (array.data_type(), to_type) {
+        (_, Decimal256(p, s)) => rescale_from::<Decimal256Type, i256>(array, *p, *s, conversion),
+        (_, Decimal32(p, s)) => rescale_from::<Decimal32Type, i32>(array, *p, *s, conversion),
+        (Decimal32(..) | Decimal64(..), Decimal64(p, s)) => {
+            rescale_from::<Decimal64Type, i64>(array, *p, *s, conversion)
+        }
+        (Decimal128(..), Decimal64(p, s)) => {
+            rescale_from::<Decimal64Type, i128>(array, *p, *s, conversion)
+        }
+        (Decimal256(..), Decimal64(p, s)) => {
+            rescale_from::<Decimal64Type, i256>(array, *p, *s, conversion)
+        }
+        (Decimal256(..), Decimal128(p, s)) => {
+            rescale_from::<Decimal128Type, i256>(array, *p, *s, conversion)
+        }
+        (_, Decimal128(p, s)) => rescale_from::<Decimal128Type, i128>(array, *p, *s, conversion),
+        _ => unreachable!("the dispatcher routes only decimal to decimal casts here"),
+    }
+}
+
+fn rescale_from<O, W>(
+    array: &dyn Array,
+    precision: u8,
+    scale: i8,
+    conversion: &ConversionOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    O: DecimalType,
+    O::Native: WrappingDecimal,
+    W: WrappingDecimal,
+{
+    match array.data_type() {
+        DataType::Decimal32(_, s) => {
+            rescale::<Decimal32Type, O, W>(array.as_primitive(), *s, precision, scale, conversion)
+        }
+        DataType::Decimal64(_, s) => {
+            rescale::<Decimal64Type, O, W>(array.as_primitive(), *s, precision, scale, conversion)
+        }
+        DataType::Decimal128(_, s) => {
+            rescale::<Decimal128Type, O, W>(array.as_primitive(), *s, precision, scale, conversion)
+        }
+        DataType::Decimal256(_, s) => {
+            rescale::<Decimal256Type, O, W>(array.as_primitive(), *s, precision, scale, conversion)
+        }
+        other => unreachable!("{other} is not a decimal type"),
+    }
+}
+
+fn rescale<I, O, W>(
+    array: &PrimitiveArray<I>,
+    in_scale: i8,
+    precision: u8,
+    scale: i8,
+    conversion: &ConversionOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    I: DecimalType,
+    I::Native: WrappingDecimal,
+    O: DecimalType,
+    O::Native: WrappingDecimal,
+    W: WrappingDecimal,
+{
+    let ten = W::wrap(i256::from_i128(10));
+    let delta = scale as i32 - in_scale as i32;
+    let multiplier = ten.pow_wrapping(delta.unsigned_abs());
+    let bound = ten.pow_wrapping(precision as u32);
+    let result = array.try_unary::<_, O, _>(|v| {
+        let v = W::wrap(v.widen());
+        let v = if conversion.allow_decimal_truncate {
+            truncating_rescale(v, delta, multiplier)
+        } else {
+            checked_rescale(
+                v,
+                delta,
+                multiplier,
+                bound,
+                in_scale as i32,
+                scale,
+                precision,
+            )?
+        };
+        Ok::<_, ArrowError>(O::Native::wrap(v.widen()))
+    })?;
+    Ok(Arc::new(result.with_precision_and_scale(precision, scale)?))
+}
+
+/// Arrow C++ `Rescale` without a data loss check: `v` multiplied or divided
+/// by `multiplier`, ten to the power of `|delta|`, wrapping. A division by
+/// more digits than the width holds, which Arrow C++ leaves undefined, is
+/// zero.
+fn truncating_rescale<W: WrappingDecimal>(v: W, delta: i32, multiplier: W) -> W {
+    if delta > 0 {
+        v.mul_wrapping(multiplier)
+    } else if delta.unsigned_abs() > W::MAX_DIGITS {
+        W::ZERO
+    } else {
+        v.div_wrapping(multiplier)
+    }
+}
+
+/// Arrow C++ `Rescale` followed by `FitsInPrecision`: `v` multiplied or
+/// divided by `multiplier`, ten to the power of `|delta|`, refused when that
+/// loses digits or wraps, or when the result is not below `bound`, ten to the
+/// power of `precision`.
+///
+/// # Errors
+///
+/// Returns [`ArrowError::CastError`] for a value that loses digits or does not
+/// fit `precision`.
+fn checked_rescale<W: WrappingDecimal>(
+    v: W,
+    delta: i32,
+    multiplier: W,
+    bound: W,
+    in_scale: i32,
+    scale: i8,
+    precision: u8,
+) -> Result<W, ArrowError> {
+    let rescaled = if delta.unsigned_abs() > W::MAX_DIGITS {
+        // Arrow C++ reads past its power of ten table here. No value of the
+        // width keeps its digits, so only zero rescales.
+        (v == W::ZERO).then_some(v)
+    } else if delta < 0 {
+        (v.mod_wrapping(multiplier) == W::ZERO).then(|| v.div_wrapping(multiplier))
+    } else {
+        let product = v.mul_wrapping(multiplier);
+        let overflowed = if v.is_lt(W::ZERO) {
+            product.is_gt(v)
+        } else {
+            product.is_lt(v)
+        };
+        (!overflowed).then_some(product)
+    };
+    let rescaled = rescaled.ok_or_else(|| {
+        ArrowError::CastError(format!(
+            "Rescaling decimal value {v:?} from scale {in_scale} to scale {scale} would cause data loss"
+        ))
+    })?;
+    if !rescaled.fits(bound) {
+        return Err(ArrowError::CastError(format!(
+            "Decimal value {rescaled:?} does not fit in precision {precision}"
+        )));
+    }
+    Ok(rescaled)
+}
+
+/// Parses strings and binary values to the decimal type `D` as Arrow C++
+/// `Decimal*::FromString` and its cast kernel do: an optional sign, digits
+/// with an optional fraction, and an optional exponent, accumulated with
+/// wrapping in the width of `D` (refused beyond the signed range for Decimal32
+/// and Decimal64), then rescaled to `scale`. Without `allow_decimal_truncate`
+/// a value that loses digits or does not fit `precision` is refused; with it
+/// the value is rescaled with wrapping multiplication or truncating division.
+///
+/// # Errors
+///
+/// Returns [`ArrowError::CastError`] for the first value refused.
+pub(crate) fn conversion_parse_decimal<D>(
+    array: &dyn Array,
+    precision: u8,
+    scale: i8,
+    conversion: &ConversionOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    D: DecimalType,
+    D::Native: WrappingDecimal,
+{
+    let ten = D::Native::usize_as(10);
+    let bound = ten.pow_wrapping(precision as u32);
+    let narrow = D::BYTE_LENGTH <= 8;
+    let parse = |text: &[u8]| -> Result<D::Native, ArrowError> {
+        let invalid = || {
+            ArrowError::CastError(format!(
+                "The string '{}' is not a valid {} number",
+                String::from_utf8_lossy(text),
+                D::PREFIX
+            ))
+        };
+        let (negative, rest) = match text.first() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            Some(_) => (false, text),
+            None => return Err(invalid()),
+        };
+        let digits_run = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+        let whole = digits_run(rest);
+        let (whole_digits, mut rest) = rest.split_at(whole);
+        let mut fraction_digits: &[u8] = &[];
+        let mut exponent = 0;
+        if !rest.is_empty() {
+            if rest[0] == b'.' {
+                let fraction = digits_run(&rest[1..]);
+                fraction_digits = &rest[1..1 + fraction];
+                rest = &rest[1 + fraction..];
+            }
+            if whole_digits.is_empty() && fraction_digits.is_empty() {
+                return Err(invalid());
+            }
+            if !rest.is_empty() {
+                if rest[0] != b'e' && rest[0] != b'E' {
+                    return Err(invalid());
+                }
+                let mut digits = &rest[1..];
+                if digits.first() == Some(&b'+') {
+                    digits = &digits[1..];
+                }
+                exponent = parse_cpp_integer::<i32>(digits).ok_or_else(invalid)?;
+            }
+        } else if whole_digits.is_empty() {
+            return Err(invalid());
+        }
+        let digits = whole_digits.iter().chain(fraction_digits);
+        let mut value = if narrow {
+            let wide = digits.fold(0u64, |v, d| {
+                v.wrapping_mul(10).wrapping_add((d - b'0') as u64)
+            });
+            let max = D::Native::MAX_TOTAL_ORDER.as_usize() as u64;
+            if wide > max {
+                return Err(ArrowError::CastError(format!(
+                    "The string '{}' cannot be represented as {}",
+                    String::from_utf8_lossy(text),
+                    D::PREFIX
+                )));
+            }
+            D::Native::usize_as(wide as usize)
+        } else {
+            digits.fold(D::Native::ZERO, |v, d| {
+                v.mul_wrapping(ten)
+                    .add_wrapping(D::Native::usize_as((d - b'0') as usize))
+            })
+        };
+        if negative {
+            value = value.neg_wrapping();
+        }
+        // Arrow C++ computes the scale in 32 bits, which wraps.
+        let mut parsed_scale = (fraction_digits.len() as i32).wrapping_sub(exponent);
+        if parsed_scale < 0 {
+            if parsed_scale < -(D::MAX_SCALE as i32) {
+                return Err(ArrowError::CastError(format!(
+                    "The string '{}' cannot be represented as {}",
+                    String::from_utf8_lossy(text),
+                    D::PREFIX
+                )));
+            }
+            value = value.mul_wrapping(ten.pow_wrapping((-parsed_scale) as u32));
+            parsed_scale = 0;
+        }
+        let delta = scale as i64 - parsed_scale as i64;
+        // A delta beyond 32 bits is beyond every width, as its clamp is.
+        let delta = delta.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let multiplier = ten.pow_wrapping(delta.unsigned_abs());
+        if conversion.allow_decimal_truncate {
+            Ok(truncating_rescale(value, delta, multiplier))
+        } else {
+            checked_rescale(
+                value,
+                delta,
+                multiplier,
+                bound,
+                parsed_scale,
+                scale,
+                precision,
+            )
+        }
+    };
+    let result = byte_values(array)
+        .map(|value| value.map(parse).transpose())
+        .collect::<Result<PrimitiveArray<D>, _>>()?;
+    Ok(Arc::new(result.with_precision_and_scale(precision, scale)?))
+}
+
+/// Converts decimals to integers as Arrow C++ does.
+///
+/// Without `allow_decimal_truncate` a value is rescaled to scale zero and
+/// refused when that loses digits or overflows; with it a positive scale
+/// divides the fraction away and a negative scale multiplies with wrapping.
+/// The integer is then refused outside the target range unless
+/// `allow_int_overflow`, which keeps its low bits instead.
+///
+/// # Errors
+///
+/// Returns [`ArrowError::CastError`] for the first value that loses digits or
+/// does not fit the target.
+fn conversion_decimal_to_integer<D, T>(
+    array: &PrimitiveArray<D>,
+    base: D::Native,
+    scale: i8,
+    conversion: &ConversionOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    T: ArrowPrimitiveType,
+    T::Native: NumCast,
+    D: DecimalType + ArrowPrimitiveType,
+    D::Native: ToPrimitive,
+{
+    let multiplier = base.pow_wrapping(scale.unsigned_abs() as u32);
+    let rescale = |v: D::Native| -> Result<D::Native, ArrowError> {
+        let lost = || {
+            ArrowError::CastError(format!(
+                "Rescaling decimal value {v:?} with scale {scale} would cause data loss"
+            ))
+        };
+        if scale > 0 {
+            let whole = v.div_wrapping(multiplier);
+            if !conversion.allow_decimal_truncate && v.mod_wrapping(multiplier) != D::Native::ZERO {
+                return Err(lost());
+            }
+            Ok(whole)
+        } else {
+            let whole = v.mul_wrapping(multiplier);
+            let overflowed = if v.is_lt(D::Native::ZERO) {
+                whole.is_gt(v)
+            } else {
+                whole.is_lt(v)
+            };
+            if !conversion.allow_decimal_truncate && overflowed {
+                return Err(lost());
+            }
+            Ok(whole)
+        }
+    };
+    // Arrow C++ narrows the target bounds to a 32 or 64 bit decimal's width.
+    // A maximum that does not fit wraps to -1 and its minimum to 0, so the
+    // range is empty and every value is out of bounds.
+    let target_width = T::Native::get_byte_width();
+    let bounds_wrap = D::BYTE_LENGTH <= 8
+        && (target_width > D::BYTE_LENGTH
+            || (target_width == D::BYTE_LENGTH && T::DATA_TYPE.is_unsigned_integer()));
+    let refuse_all = bounds_wrap && !conversion.allow_int_overflow;
+    let result = array.try_unary::<_, T, _>(|v| {
+        let whole = rescale(v)?;
+        if refuse_all {
+            return Err(ArrowError::CastError(format!(
+                "Integer value {whole:?} out of bounds of {}",
+                T::DATA_TYPE
+            )));
+        }
+        match <T::Native as NumCast>::from::<D::Native>(whole) {
+            Some(value) => Ok(value),
+            None if conversion.allow_int_overflow => Ok(T::Native::usize_as(whole.as_usize())),
+            None => Err(ArrowError::CastError(format!(
+                "Integer value {whole:?} not in range of {}",
+                T::DATA_TYPE
+            ))),
+        }
+    })?;
+    Ok(Arc::new(result))
+}
+
 /// Cast a decimal array to a floating point array.
 ///
 /// Conversion is lossy and follows standard floating point semantics. Values
@@ -947,12 +1396,49 @@ fn cast_integer_to_decimal<
     array: &PrimitiveArray<T>,
     precision: u8,
     scale: i8,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError>
 where
     <T as ArrowPrimitiveType>::Native: ArrowNativeTypeOp + Into<i128>,
     M: ArrowNativeTypeOp + DecimalCast,
 {
+    if cast_options.conversion.is_some() {
+        // Arrow C++ refuses a target that cannot hold every value of the
+        // source type, so no value can then fail to convert.
+        if scale < 0 {
+            return Err(ArrowError::CastError(format!(
+                "Cannot cast {} to {}({precision}, {scale}): scale must be non-negative",
+                T::DATA_TYPE,
+                D::PREFIX
+            )));
+        }
+        let digits = match T::DATA_TYPE {
+            DataType::Int8 | DataType::UInt8 => 3,
+            DataType::Int16 | DataType::UInt16 => 5,
+            DataType::Int32 | DataType::UInt32 => 10,
+            DataType::Int64 => 19,
+            _ => 20,
+        } + scale as u8;
+        if precision < digits {
+            return Err(ArrowError::CastError(format!(
+                "Cannot cast {} to {}({precision}, {scale}): precision must be at least {digits}",
+                T::DATA_TYPE,
+                D::PREFIX
+            )));
+        }
+        let factor = M::usize_as(10).pow_wrapping(scale as u32);
+        let array = array.try_unary::<_, D, _>(|v| {
+            integer_to_decimal_native::<_, M>(v)
+                .map(|v| v.mul_wrapping(factor))
+                .ok_or_else(|| {
+                    ArrowError::CastError(format!(
+                        "Cannot cast to {}({precision}, {scale}). Overflowing on {v:?}",
+                        D::PREFIX,
+                    ))
+                })
+        })?;
+        return Ok(Arc::new(array.with_precision_and_scale(precision, scale)?));
+    }
     let overflow = |v: T::Native| {
         ArrowError::CastError(format!(
             "Cannot cast to {}({precision}, {scale}). Overflowing on {v:?}",
@@ -1051,16 +1537,22 @@ pub(crate) fn cast_from_decimal<D, F>(
     from_type: &DataType,
     to_type: &DataType,
     as_float: F,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError>
 where
     D: DecimalType + ArrowPrimitiveType,
-    <D as ArrowPrimitiveType>::Native: ToPrimitive,
+    <D as ArrowPrimitiveType>::Native: ToPrimitive + CppToReal,
     F: Fn(D::Native) -> f64,
 {
     use DataType::*;
     // cast decimal to other type
     match to_type {
+        Float32 if cast_options.conversion.is_some() => {
+            Ok(conversion_decimal_to_real::<D, Float32Type>(array, *scale))
+        }
+        Float64 if cast_options.conversion.is_some() => {
+            Ok(conversion_decimal_to_real::<D, Float64Type>(array, *scale))
+        }
         UInt8 => cast_decimal_to_integer::<D, UInt8Type>(array, *scale, cast_options),
         UInt16 => cast_decimal_to_integer::<D, UInt16Type>(array, *scale, cast_options),
         UInt32 => cast_decimal_to_integer::<D, UInt32Type>(array, *scale, cast_options),
@@ -1094,11 +1586,11 @@ pub(crate) fn cast_to_decimal<D, M>(
     scale: &i8,
     from_type: &DataType,
     to_type: &DataType,
-    cast_options: &CastOptions,
+    cast_options: &CastContext,
 ) -> Result<ArrayRef, ArrowError>
 where
     D: DecimalType + ArrowPrimitiveType<Native = M>,
-    M: ArrowNativeTypeOp + DecimalCast,
+    M: ArrowNativeTypeOp + DecimalCast + WrappingDecimal,
 {
     use DataType::*;
     // cast data to decimal
@@ -1157,12 +1649,34 @@ where
             *scale,
             cast_options,
         ),
+        Float32 if cast_options.conversion.is_some() => {
+            conversion_real_to_decimal::<Float32Type, D>(
+                array.as_primitive::<Float32Type>(),
+                *precision,
+                *scale,
+                cast_options
+                    .conversion
+                    .as_ref()
+                    .expect("guarded by the match arm"),
+            )
+        }
         Float32 => cast_floating_point_to_decimal::<_, D>(
             array.as_primitive::<Float32Type>(),
             *precision,
             *scale,
             cast_options,
         ),
+        Float64 if cast_options.conversion.is_some() => {
+            conversion_real_to_decimal::<Float64Type, D>(
+                array.as_primitive::<Float64Type>(),
+                *precision,
+                *scale,
+                cast_options
+                    .conversion
+                    .as_ref()
+                    .expect("guarded by the match arm"),
+            )
+        }
         Float64 => cast_floating_point_to_decimal::<_, D>(
             array.as_primitive::<Float64Type>(),
             *precision,
@@ -1178,6 +1692,406 @@ where
             "Casting from {from_type} to {to_type} not supported"
         ))),
     }
+}
+
+/// A floating point type Arrow C++ converts to decimals with `FromReal` and
+/// from decimals with `ToReal`.
+pub(crate) trait CppReal:
+    ArrowNativeType
+    + PartialOrd
+    + std::ops::Add<Output = Self>
+    + std::ops::Mul<Output = Self>
+    + std::ops::Neg<Output = Self>
+{
+    /// Bits of the significand, including the implicit bit.
+    const MANTISSA_BITS: i32;
+    /// `ceil(log10(2 ^ MANTISSA_BITS))`.
+    const MANTISSA_DIGITS: i32;
+    /// `10 ^ exp`, correctly rounded, as Arrow C++ tabulates it.
+    fn power_of_ten(exp: i32) -> Self;
+    /// The value rounded to an integer, half to even.
+    fn nearbyint(self) -> Self;
+    /// The value, exactly.
+    fn widen(self) -> f64;
+    /// The integer, rounded to nearest.
+    fn from_i64(x: i64) -> Self;
+    /// The integer, rounded to nearest.
+    fn from_u64(x: u64) -> Self;
+    /// `x * 2^64`, `x * 2^128` and `x * 2^192` as Arrow C++ `RealTraits`
+    /// computes them; for `f32` the latter two are infinite unless `x` is 0.
+    fn two_to(x: Self, exp: i32) -> Self;
+}
+
+/// `10 ^ exp` as Arrow C++ `LargePowerOfTen` returns it: from its table
+/// within 76, otherwise by `pow`.
+fn large_power_of_ten<R: CppReal + num_traits::Float>(exp: i32) -> R {
+    if (-76..=76).contains(&exp) {
+        R::power_of_ten(exp)
+    } else {
+        R::from_i64(10).powi(exp)
+    }
+}
+
+impl CppReal for f32 {
+    const MANTISSA_BITS: i32 = 24;
+    const MANTISSA_DIGITS: i32 = 8;
+    fn power_of_ten(exp: i32) -> Self {
+        format!("1e{exp}")
+            .parse()
+            .expect("a power of ten is a valid float literal")
+    }
+    fn nearbyint(self) -> Self {
+        self.round_ties_even()
+    }
+    fn widen(self) -> f64 {
+        self as f64
+    }
+    fn from_i64(x: i64) -> Self {
+        x as f32
+    }
+    fn from_u64(x: u64) -> Self {
+        x as f32
+    }
+    fn two_to(x: Self, exp: i32) -> Self {
+        match exp {
+            64 => x * 1.8446744e19,
+            _ if x == 0.0 => 0.0,
+            _ => f32::INFINITY,
+        }
+    }
+}
+
+impl CppReal for f64 {
+    const MANTISSA_BITS: i32 = 53;
+    const MANTISSA_DIGITS: i32 = 16;
+    fn power_of_ten(exp: i32) -> Self {
+        format!("1e{exp}")
+            .parse()
+            .expect("a power of ten is a valid float literal")
+    }
+    fn nearbyint(self) -> Self {
+        self.round_ties_even()
+    }
+    fn widen(self) -> f64 {
+        self
+    }
+    fn from_i64(x: i64) -> Self {
+        x as f64
+    }
+    fn from_u64(x: u64) -> Self {
+        x as f64
+    }
+    fn two_to(x: Self, exp: i32) -> Self {
+        match exp {
+            64 => x * 1.8446744073709552e19,
+            128 => x * 3.402823669209385e38,
+            _ => x * 6.277101735386681e57,
+        }
+    }
+}
+
+/// A decimal native Arrow C++ converts to floating point with
+/// `DecimalRealConversion::ToReal`.
+pub(crate) trait CppToReal: Copy {
+    /// Whether the value is negative.
+    fn is_negative(self) -> bool;
+    /// The negated value, wrapping.
+    fn negate(self) -> Self;
+    /// Whether the non-negative value is at most `max`, so that C++ does not
+    /// split it into whole and fraction; Decimal256 requires less than `max`.
+    fn precise(self, max: u64) -> bool;
+    /// The quotient and remainder of the non-negative value by `10 ^ scale`.
+    fn whole_and_fraction(self, scale: i8) -> (Self, Self);
+    /// The non-negative value as C++ `ToRealPositiveNoSplit` sums it, before
+    /// the power of ten.
+    fn to_real<R: CppReal>(self) -> R;
+}
+
+impl CppToReal for i32 {
+    fn is_negative(self) -> bool {
+        self < 0
+    }
+    fn negate(self) -> Self {
+        self.wrapping_neg()
+    }
+    fn precise(self, max: u64) -> bool {
+        self as i64 as u64 <= max
+    }
+    fn whole_and_fraction(self, scale: i8) -> (Self, Self) {
+        let power = 10_i32.wrapping_pow(scale as u32);
+        (self.wrapping_div(power), self.wrapping_rem(power))
+    }
+    fn to_real<R: CppReal>(self) -> R {
+        R::from_i64(self as i64)
+    }
+}
+
+impl CppToReal for i64 {
+    fn is_negative(self) -> bool {
+        self < 0
+    }
+    fn negate(self) -> Self {
+        self.wrapping_neg()
+    }
+    fn precise(self, max: u64) -> bool {
+        self as u64 <= max
+    }
+    fn whole_and_fraction(self, scale: i8) -> (Self, Self) {
+        let power = 10_i64.wrapping_pow(scale as u32);
+        (self.wrapping_div(power), self.wrapping_rem(power))
+    }
+    fn to_real<R: CppReal>(self) -> R {
+        R::from_i64(self)
+    }
+}
+
+impl CppToReal for i128 {
+    fn is_negative(self) -> bool {
+        self < 0
+    }
+    fn negate(self) -> Self {
+        self.wrapping_neg()
+    }
+    fn precise(self, max: u64) -> bool {
+        (self >> 64) == 0 && self as u64 <= max
+    }
+    fn whole_and_fraction(self, scale: i8) -> (Self, Self) {
+        let power = 10_i128.wrapping_pow(scale as u32);
+        (self.wrapping_div(power), self.wrapping_rem(power))
+    }
+    fn to_real<R: CppReal>(self) -> R {
+        R::two_to(R::from_i64((self >> 64) as i64), 64) + R::from_u64(self as u64)
+    }
+}
+
+impl CppToReal for i256 {
+    fn is_negative(self) -> bool {
+        self < i256::ZERO
+    }
+    fn negate(self) -> Self {
+        self.wrapping_neg()
+    }
+    fn precise(self, max: u64) -> bool {
+        let (low, high) = self.to_parts();
+        high == 0 && (low >> 64) == 0 && (low as u64) < max
+    }
+    fn whole_and_fraction(self, scale: i8) -> (Self, Self) {
+        let power = i256::from_i128(10).wrapping_pow(scale as u32);
+        (self.wrapping_div(power), self.wrapping_rem(power))
+    }
+    fn to_real<R: CppReal>(self) -> R {
+        let (low, high) = self.to_parts();
+        let parts = [
+            low as u64,
+            (low >> 64) as u64,
+            high as u64,
+            (high >> 64) as u64,
+        ];
+        let mut x = R::from_i64(0);
+        x = x + R::two_to(R::from_u64(parts[3]), 192);
+        x = x + R::two_to(R::from_u64(parts[2]), 128);
+        x = x + R::two_to(R::from_u64(parts[1]), 64);
+        x + R::from_u64(parts[0])
+    }
+}
+
+/// Converts decimal values of `scale` to the floating point type `R` as
+/// Arrow C++ `DecimalRealConversion::ToReal` does: the magnitude, multiplied
+/// by `10 ^ -scale` in `R`, split into whole and fraction when it is not an
+/// integer `R` holds exactly, and then signed.
+pub(crate) fn conversion_decimal_to_real<D, R>(array: &dyn Array, scale: i8) -> ArrayRef
+where
+    D: DecimalType,
+    D::Native: CppToReal,
+    R: ArrowPrimitiveType,
+    R::Native: CppReal + num_traits::Float,
+{
+    let power: R::Native = large_power_of_ten(-(scale as i32));
+    let max = (1_u64 << R::Native::MANTISSA_BITS) - 1;
+    let positive = |x: D::Native| -> R::Native {
+        if scale <= 0 || x.precise(max) {
+            return x.to_real::<R::Native>() * power;
+        }
+        let (whole, fraction) = x.whole_and_fraction(scale);
+        whole.to_real::<R::Native>() * R::Native::from_i64(1)
+            + fraction.to_real::<R::Native>() * power
+    };
+    let array = array.as_primitive::<D>().unary::<_, R>(|x| {
+        if x.is_negative() {
+            -positive(x.negate())
+        } else {
+            positive(x)
+        }
+    });
+    Arc::new(array)
+}
+
+/// `ceil(log2(10 ^ k))` for `k` in `0..=76`, as Arrow C++ tabulates it.
+const CEIL_LOG2_POWERS_OF_TEN: [i32; 77] = [
+    0, 4, 7, 10, 14, 17, 20, 24, 27, 30, 34, 37, 40, 44, 47, 50, 54, 57, 60, 64, 67, 70, 74, 77,
+    80, 84, 87, 90, 94, 97, 100, 103, 107, 110, 113, 117, 120, 123, 127, 130, 133, 137, 140, 143,
+    147, 150, 153, 157, 160, 163, 167, 170, 173, 177, 180, 183, 187, 190, 193, 196, 200, 203, 206,
+    210, 213, 216, 220, 223, 226, 230, 233, 236, 240, 243, 246, 250, 253,
+];
+
+/// The normalized fraction in `[0.5, 1)` and the exponent of positive finite `value`.
+fn frexp(value: f64) -> (f64, i32) {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    if exponent == 0 {
+        let (fraction, exponent) = frexp(value * 2f64.powi(54));
+        return (fraction, exponent - 54);
+    }
+    let fraction = f64::from_bits((bits & !(0x7ff << 52)) | (1022 << 52));
+    (fraction, exponent - 1022)
+}
+
+/// Non-negative `x` shifted right by `bits`, rounded half to even.
+fn rounded_right_shift(x: i256, bits: i32) -> i256 {
+    use num_traits::{WrappingShl, WrappingShr};
+    if bits == 0 {
+        return x;
+    }
+    if bits >= 256 {
+        return i256::ZERO;
+    }
+    let quotient = x.wrapping_shr(bits as u32);
+    let remainder = x.wrapping_sub(quotient.wrapping_shl(bits as u32));
+    let half = i256::ONE.wrapping_shl(bits as u32 - 1);
+    if remainder > half || (remainder == half && quotient.as_i128() & 1 == 1) {
+        quotient.wrapping_add(i256::ONE)
+    } else {
+        quotient
+    }
+}
+
+/// Converts floating point values to the decimal type `D` as Arrow C++
+/// `Decimal*::FromReal` does: exactly, rounding half to even, through the
+/// binary significand for Decimal64, Decimal128 and Decimal256 with a
+/// non-negative scale, and approximately in floating point otherwise. With
+/// `allow_decimal_truncate` a value that cannot be converted becomes zero.
+///
+/// # Errors
+///
+/// Returns [`ArrowError::CastError`] for the first non-finite value or value
+/// that does not fit the target precision, without `allow_decimal_truncate`.
+pub(crate) fn conversion_real_to_decimal<R, D>(
+    array: &PrimitiveArray<R>,
+    precision: u8,
+    scale: i8,
+    conversion: &ConversionOptions,
+) -> Result<ArrayRef, ArrowError>
+where
+    R: ArrowPrimitiveType,
+    R::Native: CppReal + std::fmt::Display,
+    D: DecimalType,
+    D::Native: WrappingDecimal,
+{
+    use num_traits::WrappingShl;
+    let max_precision = D::MAX_PRECISION as i32;
+    let (p, s) = (precision as i32, scale as i32);
+    let narrow_approx = max_precision <= Decimal64Type::MAX_PRECISION as i32;
+    let real_scale = R::Native::power_of_ten(s);
+    let real_max = R::Native::power_of_ten(p);
+    let limit = R::Native::power_of_ten(p - s.max(0));
+    let ten = |exp: i32| i256::from_i128(10).wrapping_pow(exp as u32);
+    let width = |x: i256| D::Native::wrap(x).widen();
+    let max_abs = ten(p);
+    let overflow = |real: R::Native| {
+        ArrowError::CastError(format!(
+            "Cannot convert {real} to {}({precision}, {scale}): overflow",
+            D::PREFIX
+        ))
+    };
+    let approx = |real: R::Native| -> Result<i256, ArrowError> {
+        let x = if narrow_approx {
+            let x = (real * real_scale).nearbyint();
+            if x >= real_max {
+                return Err(overflow(real));
+            }
+            x.widen()
+        } else {
+            let x = (real.widen() * f64::power_of_ten(s)).nearbyint();
+            if x >= f64::power_of_ten(p) {
+                return Err(overflow(real));
+            }
+            x
+        };
+        i256::from_f64(x).ok_or_else(|| overflow(real))
+    };
+    let from_positive = |real: R::Native| -> Result<i256, ArrowError> {
+        if max_precision == Decimal32Type::MAX_PRECISION as i32 || s < 0 {
+            return approx(real);
+        }
+        if real > limit {
+            return Err(overflow(real));
+        }
+        let (fraction, exponent) = frexp(real.widen());
+        let mantissa = (fraction * 2f64.powi(R::Native::MANTISSA_BITS)) as u64;
+        let k = exponent - R::Native::MANTISSA_BITS;
+        let mut x = i256::from_i128(mantissa as i128);
+        if k < 0 {
+            let mut right_shift_by = -k;
+            let mut mul_by_ten_to = s;
+            let safe = max_precision - R::Native::MANTISSA_DIGITS;
+            if mul_by_ten_to <= safe {
+                x = width(x.wrapping_mul(ten(mul_by_ten_to)));
+                x = width(rounded_right_shift(x, right_shift_by));
+            } else {
+                x = width(x.wrapping_mul(ten(safe)));
+                mul_by_ten_to -= safe;
+                let step = (max_precision - p).max(1);
+                let (mut total_exp, mut total_shift) = (0, 0);
+                while mul_by_ten_to > 0 && right_shift_by > 0 {
+                    let exp = mul_by_ten_to.min(step);
+                    total_exp += exp;
+                    let bits = right_shift_by
+                        .min(CEIL_LOG2_POWERS_OF_TEN[total_exp as usize] - total_shift);
+                    total_shift += bits;
+                    x = width(rounded_right_shift(x, bits));
+                    right_shift_by -= bits;
+                    x = width(x.wrapping_mul(ten(exp)));
+                    mul_by_ten_to -= exp;
+                }
+                if mul_by_ten_to > 0 {
+                    x = width(x.wrapping_mul(ten(mul_by_ten_to)));
+                }
+                if right_shift_by > 0 {
+                    x = width(rounded_right_shift(x, right_shift_by));
+                }
+            }
+        } else {
+            x = width(x.wrapping_mul(ten(s)));
+            x = width(x.wrapping_shl(k as u32));
+        }
+        if x.wrapping_abs() >= max_abs {
+            return Err(overflow(real));
+        }
+        Ok(x)
+    };
+    let zero = R::Native::usize_as(0);
+    let from_real = |real: R::Native| -> Result<i256, ArrowError> {
+        if !real.widen().is_finite() {
+            Err(ArrowError::CastError(format!(
+                "Cannot convert {real} to {}",
+                D::PREFIX
+            )))
+        } else if real == zero {
+            Ok(i256::ZERO)
+        } else if real < zero {
+            from_positive(-real).map(|x| x.wrapping_neg())
+        } else {
+            from_positive(real)
+        }
+    };
+    array
+        .try_unary::<_, D, _>(|real| match from_real(real) {
+            Ok(x) => Ok(D::Native::wrap(x)),
+            Err(_) if conversion.allow_decimal_truncate => Ok(D::Native::usize_as(0)),
+            Err(error) => Err(error),
+        })?
+        .with_precision_and_scale(precision, scale)
+        .map(|array| Arc::new(array) as ArrayRef)
 }
 
 #[cfg(test)]
