@@ -223,7 +223,11 @@ impl MutableBuffer {
         let len = bytes.len();
         let data = bytes.ptr();
         #[cfg(feature = "pool")]
-        let reservation = bytes.reservation.take();
+        let (reservation, bytes) = {
+            let mut bytes = bytes;
+            let reservation = mem::take(&mut bytes.reservation);
+            (reservation, bytes)
+        };
 
         mem::forget(bytes);
 
@@ -577,8 +581,15 @@ impl MutableBuffer {
     pub(super) fn into_buffer(self) -> Buffer {
         let bytes = unsafe { Bytes::new(self.data, self.len, Deallocation::Standard(self.layout)) };
         #[cfg(feature = "pool")]
-        bytes.reservation.replace(self.reservation.take());
-        std::mem::forget(self);
+        let (bytes, this) = {
+            let mut bytes = bytes;
+            let mut this = self;
+            bytes.reservation = mem::take(&mut this.reservation);
+            (bytes, this)
+        };
+        #[cfg(not(feature = "pool"))]
+        let this = self;
+        std::mem::forget(this);
         Buffer::from(bytes)
     }
 

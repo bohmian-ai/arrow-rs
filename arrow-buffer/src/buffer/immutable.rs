@@ -460,7 +460,11 @@ impl Buffer {
             .map(|bytes| unsafe {
                 let ptr = bytes.ptr().as_ptr().cast();
                 #[cfg(feature = "pool")]
-                drop(bytes.reservation.take());
+                let bytes = {
+                    let mut bytes = bytes;
+                    drop(std::mem::take(&mut bytes.reservation));
+                    bytes
+                };
                 std::mem::forget(bytes);
                 // Safety
                 // Verified that bytes layout matches that of Vec
